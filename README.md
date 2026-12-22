@@ -1,0 +1,52 @@
+# revenantport v0.2.0
+
+revenantport is a clean-room native 64-bit reimplementation of **Revenant**
+(1999) for Linux x86_64 and ARM64, written in pure C11 with SDL2. It bundles
+**revenant-editor**, a map editor for modders.
+
+## Highlights
+
+- 1:1 1999 retail VFX, including the Keep Summoning `gvortex`, 32+ retail
+  spells and 12 talisman combos decoded from CGSR `.i2d` and `.i3d` effects,
+  directional combat impacts, and flickering torches.
+- Full story and quest scripting parity across the Keep, Ogrok Arena, Spider
+  Island, and Final Sanctuary.
+- 3D Z-buffer occlusion, area-accurate 1999 lighting, and smooth 360° steering.
+- Four-hero local co-op on a shared screen. Opt-in Endless Mode uses
+  `--endless` and supports difficulty scaling through `--players 8`.
+- Reported release validation passed 49/49 CTest cases on x86_64 Release,
+  ASan+UBSan, and ARM64 musl under QEMU.
+
+## Game data
+
+Use your own installed GOG 1.22L copy of Revenant. The project includes zero
+copyrighted game assets. This is an independent, unaffiliated community project.
+[Project page](https://goodoldgames.dev/en/page/revenant) · [Legal](LEGAL.md)
+
+## Build
+
+Install a C11 compiler, CMake, pkg-config, and the SDL2 development package.
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctest --test-dir build --output-on-failure
+```
+
+For ARM64 cross-builds, set `RVN_VIM1S_CROSS_ROOT` to the directory containing
+the aarch64 musl toolchain and static SDL2. It defaults to `/opt/vim1s-cross`.
+The toolchain file also accepts a CMake override via `-DRVN_VIM1S_CROSS_ROOT=...`.
+See the [VIM1S cross-build runbook](docs/VIM1S.md).
+
+## Quickstart
+
+Run these commands from the binary release directory or your local `build/`.
+
+```sh
+./revenantport --data "/path/to/Revenant" --menu
+./revenantport --data "/path/to/Revenant" --spawn Town --coop 4
+./revenantport --data "/path/to/Revenant" --endless --players 8
+./revenant-editor --help
+```
+
+[Changelog](CHANGELOG.md) · [Credits](CREDITS.md) · [Third-party notices](THIRD_PARTY.md) · [Clean-room methodology](CLEAN_ROOM.md)
+
+[Source code license (GPL-3.0-or-later)](LICENSE) · [Documentation license (CC BY 4.0)](LICENSE-docs)

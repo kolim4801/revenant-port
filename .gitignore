@@ -1,0 +1,18 @@
+# build artefacts
+build/
+build-*/
+dist/
+Testing/
+
+# editor/OS noise
+*.swp
+*~
+.DS_Store
+
+# live-state symlinks/plugin dirs managed by the organizer watchdog (never committed)
+CHECKLIST.md
+.v2c/
+.video_agent/
+
+# private RE working notes (never committed — only cleaned prose goes to docs/)
+notes-private/
