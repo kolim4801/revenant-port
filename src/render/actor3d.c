@@ -195,10 +195,24 @@ uint32_t rvn_actor3d_resolve_state(const struct rvn_cgsr *c, const char *req_sta
     return 0;
 }
 
-static float advance_frame(const struct rvn_cgsr *c, uint32_t state,
+static int is_locomotion_req(const char *req)
+{
+    const char *name = rvn_cgsr_state_base_name(req ? req : "stand", NULL);
+    return equal(name, "walk") || equal(name, "combat_walk") ||
+           equal(name, "run") || equal(name, "combat_run");
+}
+
+static uint32_t animation_period(const struct actor3d_model *m, uint32_t state, int loop)
+{
+    uint32_t n = state < m->c.state_count ? m->c.states[state].anim_frames : 1u;
+    if (n < 1u) n = 1u;
+    return loop && n >= 3u && rvn_cgsr_i3d_state_closes_loop(&m->c, state) ? n - 1u : n;
+}
+
+static float advance_frame(const struct actor3d_model *m, uint32_t state,
                            float frame, float dt, int loop)
 {
-    uint32_t n = state < c->state_count ? c->states[state].anim_frames : 1;
+    uint32_t n = animation_period(m, state, loop);
     if (n <= 1) return 0;
     if (loop) return fmodf(frame + fmodf(dt, (float)n), (float)n);
     return fminf((float)(n - 1u), frame + dt);
@@ -266,12 +280,19 @@ void rvn_actor3d_slot_step_yaw(struct rvn_actor3d_cache *cache,
         slot->inited = 1;
         copy_text(slot->model_path, sizeof slot->model_path, m->path);
     } else if (slot->cur_state != state) {
+        float next_frame = 0;
+        if (is_locomotion_req(slot->last_req) && is_locomotion_req(req_state)) {
+            float old_period = (float)animation_period(m, slot->cur_state, slot->cur_loop);
+            float new_period = (float)animation_period(m, state, loop);
+            next_frame = fmodf((slot->anim_frame / old_period) * new_period, new_period);
+            if (next_frame < 0) next_frame += new_period;
+        }
         slot->prev_state = slot->cur_state;
         slot->prev_frame = slot->anim_frame;
         slot->prev_loop = slot->cur_loop;
         slot->cur_state = state;
         slot->cur_loop = loop;
-        slot->anim_frame = 0;
+        slot->anim_frame = next_frame;
         slot->blend_alpha = 0;
     }
     slot->cur_loop = loop;
@@ -279,8 +300,8 @@ void rvn_actor3d_slot_step_yaw(struct rvn_actor3d_cache *cache,
     slot->target_yaw = target;
     float dt = isfinite(dt_frames) ? fminf(30.0f, fmaxf(0, dt_frames)) : 0;
     step_yaw(slot, target, dt);
-    slot->anim_frame = advance_frame(&m->c, state, slot->anim_frame, dt, loop);
-    slot->prev_frame = advance_frame(&m->c, slot->prev_state, slot->prev_frame, dt, slot->prev_loop);
+    slot->anim_frame = advance_frame(m, state, slot->anim_frame, dt, loop);
+    slot->prev_frame = advance_frame(m, slot->prev_state, slot->prev_frame, dt, slot->prev_loop);
     slot->blend_alpha = fminf(1, slot->blend_alpha + 0.20f * dt);
 }
 

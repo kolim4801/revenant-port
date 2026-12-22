@@ -121,7 +121,8 @@ static enum rvn_world_err append_entities(
     entity.y = (int32_t)read_u32(fields + 8);
     entity.z = (int32_t)read_u32(fields + 12);
     const uint32_t tail_off = off + 1u + (uint32_t)nlen + 16u;
-    if ((entity.flags & 0x00000100u) != 0u &&
+    if (((rec->tag >> 16) & 0xffu) == 0x09u &&
+        (entity.flags & 0x00000100u) != 0u &&
         rec->body_len >= tail_off + 42u) {
       const uint8_t *tail = body + tail_off;
       entity.has_light = 1u;

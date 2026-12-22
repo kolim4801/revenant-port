@@ -11,12 +11,12 @@
 #include <string.h>
 
 #define VFX_MAX_MODELS 64u
-#define VFX_MAX_INSTANCES 32u
-#define VFX_MAX_PARTICLES 96u
-#define VFX_MAX_SCROLLS 8u
-#define VFX_MAX_FADES 4u
-#define VFX_MAX_PLAYS 4u
-#define VFX_MAX_EMITTERS 8u
+#define VFX_MAX_INSTANCES 48u
+#define VFX_MAX_PARTICLES 384u
+#define VFX_MAX_SCROLLS 16u
+#define VFX_MAX_FADES 8u
+#define VFX_MAX_PLAYS 16u
+#define VFX_MAX_EMITTERS 16u
 #define VFX_MAX_RAMP 8u
 #define VFX_MAX_SFX_QUEUE 16u
 #define VFX_PI 3.14159265358979323846f
@@ -68,6 +68,10 @@ struct vfx_emitter_def {
   float spread_deg, azimuth_deg;
   float gravity, friction, bounce;
   float emitter_circle_r;
+  float local_rot[3], rlocal_rot[3], rglobal_rot[3];
+  float relvel;
+  uint32_t num_trails;
+  uint8_t is_sphere;
   float scl_jit_min, scl_jit_max;
 };
 
@@ -91,6 +95,7 @@ struct vfx_particle {
   float x, y, z, base_z;
   float vx, vy, vz;
   float age, life, scale_jit;
+  float rot, rvel, orbit_vel;
 };
 
 struct vfx_instance {
@@ -102,20 +107,22 @@ struct vfx_instance {
   int32_t target_x, target_y, target_z;
   float fx, fy, fz;
   float yaw_rad, scale_mul, frame_rate, speed_per_frame;
-  float anim_frame, prev_frame, elapsed_frames;
+  float anim_frame, prev_frame, elapsed_frames, explode_ticks;
   uint32_t max_ticks, spawn_order;
   uint32_t rng;
   uint8_t light_r, light_g, light_b, light_intensity;
   uint16_t light_radius, light_mult;
   char tag[32];
   float emit_accum[VFX_MAX_EMITTERS];
+  float prev_emit_pos[VFX_MAX_EMITTERS][3];
+  uint8_t prev_emit_valid[VFX_MAX_EMITTERS];
   struct vfx_particle parts[VFX_MAX_PARTICLES];
   uint8_t *rgba;
   float *depth;
   size_t buf_cap;
-  uint8_t *aux_rgba[2];
-  float *aux_depth[2];
-  size_t aux_cap[2];
+  uint8_t *aux_rgba[3];
+  float *aux_depth[3];
+  size_t aux_cap[3];
   uint8_t *part_rgba[2];
   float *part_depth[2];
   size_t part_cap[2];
@@ -255,7 +262,7 @@ static const char *vfx_find_key(const char *arg, const char *key)
   size_t klen = strlen(key);
   int depth_paren = 0, depth_brack = 0, in_quote = 0;
   for (const char *p = arg; *p; ++p) {
-    if (*p == '"') { in_quote = !in_quote; continue; }
+    if (*p == '"') { if (in_quote || strchr(p + 1, '"')) in_quote = !in_quote; continue; }
     if (in_quote) continue;
     if (*p == '(') { ++depth_paren; continue; }
     if (*p == ')') { if (depth_paren > 0) --depth_paren; continue; }
@@ -436,11 +443,13 @@ static void vfx_lookup_part_obj(const struct vfx_model *m, const char *name_expr
   out_uv[2] = out_uv[3] = 1.0f;
   char clean[40];
   const char *p = vfx_skip_ws(name_expr);
+  if (*p == '"') ++p;
   size_t n = 0;
   while (*p && *p != ',' && *p != ')' && *p != ' ' && *p != '\t') {
     if (n + 1u < sizeof clean) clean[n++] = *p;
     ++p;
   }
+  if (n > 0u && clean[n - 1u] == '"') --n;
   clean[n] = 0;
   uint64_t mask = rvn_cgsr_i3d_object_mask(&m->c, clean);
   *out_mask = mask;
@@ -492,28 +501,61 @@ static void vfx_lookup_part_obj(const struct vfx_model *m, const char *name_expr
   }
 }
 
+static void vfx_parse_rotation(const char *val, float out[3])
+{
+  if (!val) return;
+  const char *p = strchr(val, '(');
+  if (!p) return;
+  ++p;
+  for (unsigned i = 0; i < 3u; ++i) {
+    char *end;
+    float v = strtof(p, &end);
+    if (end == p) return;
+    out[i] = vfx_finite_clamp(v, -36000.0f, 36000.0f, 0.0f);
+    p = vfx_skip_ws(end);
+    if (i < 2u) {
+      if (*p != ',') return;
+      ++p;
+    }
+  }
+}
+
 static void vfx_parse_model_scripts(struct vfx_model *m)
 {
   uint32_t sc = rvn_cgsr_i3d_script_count(&m->c);
+  uint32_t st_count = m->c.state_count;
+  uint64_t *st_base = calloc(st_count, sizeof *st_base);
+  if (st_base) {
+    for (uint32_t s = 1u; s < st_count; ++s)
+      st_base[s] = st_base[s - 1u] + rvn_cgsr_i3d_state_frame_count(&m->c, s - 1u);
+  }
   for (uint32_t i = 0; i < sc; ++i) {
     struct rvn_cgsr_i3d_script_event ev;
     if (!rvn_cgsr_i3d_script_get(&m->c, i, &ev)) continue;
+    uint32_t local_frame = ev.frame;
+    if (ev.state > 0u && ev.state < m->c.state_count) {
+      uint64_t base = st_base ? st_base[ev.state] : 0u;
+      if (!st_base)
+        for (uint32_t s = 0; s < ev.state; ++s)
+          base += rvn_cgsr_i3d_state_frame_count(&m->c, s);
+      if (base <= ev.frame) local_frame = ev.frame - (uint32_t)base;
+    }
     if (vfx_ieq(ev.cmd, "blendcont")) {
       if (m->blend_count < VFX_MAX_PLAYS) {
         m->blends[m->blend_count++] = (struct vfx_blend_evt){
-          .state = ev.state, .frame = ev.frame, .mode = vfx_parse_blend_name(ev.arg)
+          .state = ev.state, .frame = local_frame, .mode = vfx_parse_blend_name(ev.arg)
         };
       }
     } else if (vfx_ieq(ev.cmd, "play")) {
       if (m->play_count < VFX_MAX_PLAYS) {
         struct vfx_play_cue *pc = &m->plays[m->play_count++];
         pc->state = ev.state;
-        pc->frame = ev.frame;
+        pc->frame = local_frame;
         vfx_copy(pc->sound, sizeof pc->sound, ev.arg);
       }
     } else if (vfx_ieq(ev.cmd, "scrolltex")) {
       if (m->scroll_count < VFX_MAX_SCROLLS) {
-        struct vfx_scroll_rule sr = {.state = ev.state, .start_frame = ev.frame};
+        struct vfx_scroll_rule sr = {.state = ev.state, .start_frame = local_frame};
         const char *o = vfx_find_key(ev.arg, "obj");
         const char *du = vfx_find_key(ev.arg, "du");
         const char *dv = vfx_find_key(ev.arg, "dv");
@@ -539,7 +581,7 @@ static void vfx_parse_model_scripts(struct vfx_model *m)
     } else if (vfx_ieq(ev.cmd, "partsys")) {
       if (m->emitter_count < VFX_MAX_EMITTERS) {
         struct vfx_emitter_def ed = {
-          .state = ev.state, .start_frame = ev.frame,
+          .state = ev.state, .start_frame = local_frame,
           .part_tex_idx = -1, .part_base_px = 16.0f,
           .part_u0 = 0.0f, .part_v0 = 0.0f, .part_u1 = 1.0f, .part_v1 = 1.0f,
           .life_min = 15.0f, .life_max = 25.0f,
@@ -578,12 +620,21 @@ static void vfx_parse_model_scripts(struct vfx_model *m)
         const char *es = vfx_find_key(ev.arg, "emittersize");
         const char *et = vfx_find_key(ev.arg, "emittertype");
         const char *bm = vfx_find_key(ev.arg, "blendmode");
+        const char *nt = vfx_find_key(ev.arg, "numtrails");
+        const char *rv = vfx_find_key(ev.arg, "relvel");
+        vfx_parse_rotation(vfx_find_key(ev.arg, "localrotation"), ed.local_rot);
+        vfx_parse_rotation(vfx_find_key(ev.arg, "rlocalrotation"), ed.rlocal_rot);
+        vfx_parse_rotation(vfx_find_key(ev.arg, "rglobalrotation"), ed.rglobal_rot);
+        if (nt) ed.num_trails = (uint32_t)vfx_finite_clamp(strtof(nt, NULL), 0.0f, 3.0f, 0.0f);
+        if (rv) ed.relvel = vfx_finite_clamp(strtof(rv, NULL), -2.0f, 2.0f, 0.0f);
         if (sp) vfx_parse_range(sp, 360.0f, 360.0f, -360.0f, 360.0f, &ed.spread_deg, &tmp_b);
         if (az) vfx_parse_range(az, 180.0f, 180.0f, -360.0f, 360.0f, &ed.azimuth_deg, &tmp_b);
         if (gr) vfx_parse_range(gr, 0.0f, 0.0f, -20.0f, 20.0f, &ed.gravity, &tmp_b);
         if (fr) vfx_parse_range(fr, 0.0f, 0.0f, 0.0f, 1.0f, &ed.friction, &tmp_b);
         if (bn) vfx_parse_range(bn, 0.0f, 0.0f, -100.0f, 100.0f, &ed.bounce, &tmp_b);
-        if (es && et && vfx_lower((unsigned char)et[0]) == 'c')
+        if (et && *et == '"') ++et;
+        if (et && vfx_lower((unsigned char)*et) == 's') ed.is_sphere = 1u;
+        if (es && et && (ed.is_sphere || vfx_lower((unsigned char)*et) == 'c'))
           ed.emitter_circle_r = vfx_finite_clamp(strtof(es, NULL), 0.0f, 512.0f, 0.0f);
         if (bm) {
           char btok[24];
@@ -597,6 +648,7 @@ static void vfx_parse_model_scripts(struct vfx_model *m)
       }
     }
   }
+  free(st_base);
 }
 
 static int vfx_vfs_read_model(const struct rvn_vfs *vfs, const char *folded,
@@ -620,6 +672,9 @@ static int vfx_vfs_read_model(const struct rvn_vfs *vfs, const char *folded,
         return 1;
     }
   }
+  if (vfx_ieq(folded, "vapor") || vfx_ieq(folded, "vapor.i3d") ||
+      vfx_ieq(folded, "imagery/magic/vapor") || vfx_ieq(folded, "imagery/magic/vapor.i3d"))
+    return rvn_vfs_read(vfs, "imagery/magic/sgeyser.i3d", RVN_CGSR_MAX_BYTES, out_raw, out_len) == RVN_VFS_OK;
   return 0;
 }
 
@@ -762,6 +817,8 @@ void rvn_vfx_destroy(struct rvn_vfx_system *sys)
   for (uint32_t i = 0; i < VFX_MAX_INSTANCES; ++i) {
     free(sys->inst[i].rgba);
     free(sys->inst[i].depth);
+    free(sys->inst[i].aux_rgba[2]);
+    free(sys->inst[i].aux_depth[2]);
     for (size_t j = 0; j < 2; ++j) {
       free(sys->inst[i].aux_rgba[j]);
       free(sys->inst[i].aux_depth[j]);
@@ -833,9 +890,9 @@ int rvn_vfx_spawn(struct rvn_vfx_system *sys, const struct rvn_vfx_spawn_params 
   uint8_t *kept_rgba = in->rgba;
   float *kept_depth = in->depth;
   size_t kept_cap = in->buf_cap;
-  uint8_t *kept_aux_rgba[2] = {in->aux_rgba[0], in->aux_rgba[1]};
-  float *kept_aux_depth[2] = {in->aux_depth[0], in->aux_depth[1]};
-  size_t kept_aux_cap[2] = {in->aux_cap[0], in->aux_cap[1]};
+  uint8_t *kept_aux_rgba[3] = {in->aux_rgba[0], in->aux_rgba[1], in->aux_rgba[2]};
+  float *kept_aux_depth[3] = {in->aux_depth[0], in->aux_depth[1], in->aux_depth[2]};
+  size_t kept_aux_cap[3] = {in->aux_cap[0], in->aux_cap[1], in->aux_cap[2]};
   uint8_t *kept_part_rgba[2] = {in->part_rgba[0], in->part_rgba[1]};
   float *kept_part_depth[2] = {in->part_depth[0], in->part_depth[1]};
   size_t kept_part_cap[2] = {in->part_cap[0], in->part_cap[1]};
@@ -1088,7 +1145,6 @@ static void vfx_step_emitters(struct rvn_vfx_system *sys, struct vfx_instance *i
       vfx_eval_ramp(ed->pps, ed->pps_n, in->anim_frame - (float)ed->start_frame, pps_v);
       float rate = pps_v[0] * (dt_frames / 30.0f);
       if (rate > 0.0f) in->emit_accum[ei] += rate;
-      if (!(in->emit_accum[ei] >= 1.0f)) continue;
 
       uint32_t objs[64];
       uint32_t obj_n = 0u;
@@ -1096,6 +1152,22 @@ static void vfx_step_emitters(struct rvn_vfx_system *sys, struct vfx_instance *i
         if (ed->emitter_mask & (UINT64_C(1) << oi)) objs[obj_n++] = oi;
       }
       uint32_t origin_count = obj_n ? obj_n : 1u;
+      struct vfx_mat34 origin_wm;
+      float origin_col[3][3];
+      vfx_build_emitter_basis(sys->bones_scratch, bc, obj_n != 0u,
+                              obj_n ? objs[0] : 0u, &origin_wm, origin_col);
+      float ox = origin_wm.a[3] * cy - origin_wm.a[7] * sy;
+      float oy = origin_wm.a[3] * sy + origin_wm.a[7] * cy;
+      float origin[3] = {in->fx + s_xy * (ox + oy), in->fy + s_xy * (oy - ox),
+                         in->fz + s_z * origin_wm.a[11]};
+      float inherited[3] = {0.0f, 0.0f, 0.0f};
+      for (unsigned k = 0; k < 3u; ++k) {
+        if (in->prev_emit_valid[ei])
+          inherited[k] = ed->relvel * (origin[k] - in->prev_emit_pos[ei][k]) / fmaxf(dt_frames, 1e-3f);
+        in->prev_emit_pos[ei][k] = origin[k];
+      }
+      in->prev_emit_valid[ei] = 1u;
+      if (!(in->emit_accum[ei] >= 1.0f)) continue;
 
       while (in->emit_accum[ei] >= 1.0f) {
         in->emit_accum[ei] -= 1.0f;
@@ -1115,16 +1187,20 @@ static void vfx_step_emitters(struct rvn_vfx_system *sys, struct vfx_instance *i
           vfx_build_emitter_basis(sys->bones_scratch, bc, obj_n != 0u,
                                   obj_n ? objs[oi_k] : 0u, &wm, col);
 
-          float lx = 0.0f, ly = 0.0f;
+          float lx = 0.0f, ly = 0.0f, lz = 0.0f;
           if (ed->emitter_circle_r > 0.0f) {
             float ang = vfx_rand01(&in->rng) * 2.0f * VFX_PI;
-            float rad = sqrtf(vfx_rand01(&in->rng)) * ed->emitter_circle_r;
+            float zdir = ed->is_sphere ? 2.0f * vfx_rand01(&in->rng) - 1.0f : 0.0f;
+            float rad = (ed->is_sphere ? cbrtf(vfx_rand01(&in->rng)) :
+                         sqrtf(vfx_rand01(&in->rng))) * ed->emitter_circle_r;
+            lz = rad * zdir;
+            rad *= sqrtf(fmaxf(0.0f, 1.0f - zdir * zdir));
             lx = cosf(ang) * rad;
             ly = sinf(ang) * rad;
           }
-          float mx = wm.a[0]*lx + wm.a[1]*ly + wm.a[3];
-          float my = wm.a[4]*lx + wm.a[5]*ly + wm.a[7];
-          float mz = wm.a[8]*lx + wm.a[9]*ly + wm.a[11];
+          float mx = wm.a[0]*lx + wm.a[1]*ly + wm.a[2]*lz + wm.a[3];
+          float my = wm.a[4]*lx + wm.a[5]*ly + wm.a[6]*lz + wm.a[7];
+          float mz = wm.a[8]*lx + wm.a[9]*ly + wm.a[10]*lz + wm.a[11];
           float rx = mx * cy - my * sy, ry = mx * sy + my * cy;
           float wx_off = s_xy * (rx + ry), wy_off = s_xy * (ry - rx), wz_off = s_z * mz;
 
@@ -1139,6 +1215,7 @@ static void vfx_step_emitters(struct rvn_vfx_system *sys, struct vfx_instance *i
           float mvz = col[0][2]*lvx + col[1][2]*lvy + col[2][2]*lvz;
           float rvx = mvx * cy - mvy * sy, rvy = mvx * sy + mvy * cy;
           float wvx = s_xy * (rvx + rvy), wvy = s_xy * (rvy - rvx), wvz = s_z * mvz;
+          wvx += inherited[0]; wvy += inherited[1]; wvz += inherited[2];
 
           float life = ed->life_min + vfx_rand01(&in->rng) * (ed->life_max - ed->life_min);
           if (life < 2.0f) life = 2.0f;
@@ -1152,7 +1229,13 @@ static void vfx_step_emitters(struct rvn_vfx_system *sys, struct vfx_instance *i
             .vx = isfinite(wvx) ? wvx : 0.0f,
             .vy = isfinite(wvy) ? wvy : 0.0f,
             .vz = isfinite(wvz) ? wvz : 0.0f,
-            .age = 0.0f, .life = life, .scale_jit = jit
+            .age = 0.0f, .life = life, .scale_jit = jit,
+            .rvel = (ed->local_rot[2] + (ed->rlocal_rot[2] != 0.0f ?
+                     (2.0f * vfx_rand01(&in->rng) - 1.0f) * ed->rlocal_rot[2] : 0.0f)) *
+                    (VFX_PI / (180.0f * 30.0f)),
+            .orbit_vel = (ed->rglobal_rot[2] != 0.0f ?
+                         (2.0f * vfx_rand01(&in->rng) - 1.0f) * ed->rglobal_rot[2] : 0.0f) *
+                         (VFX_PI / (180.0f * 30.0f))
           };
         }
         if (pool_full) break;
@@ -1165,6 +1248,7 @@ static void vfx_step_emitters(struct rvn_vfx_system *sys, struct vfx_instance *i
     if (!pt->active) continue;
     const struct vfx_emitter_def *ed = &m->emitters[pt->emitter_idx];
     pt->age += dt_frames;
+    pt->rot += pt->rvel * dt_frames;
     if (pt->age >= pt->life) { pt->active = 0u; continue; }
     pt->vz -= ed->gravity * s_z * dt_frames;
     if (ed->friction >= 1.0f) {
@@ -1176,6 +1260,13 @@ static void vfx_step_emitters(struct rvn_vfx_system *sys, struct vfx_instance *i
     pt->x += pt->vx * dt_frames;
     pt->y += pt->vy * dt_frames;
     pt->z += pt->vz * dt_frames;
+    if (pt->orbit_vel != 0.0f && in->prev_emit_valid[pt->emitter_idx]) {
+      const float *origin = in->prev_emit_pos[pt->emitter_idx];
+      float x = pt->x - origin[0], y = pt->y - origin[1];
+      float angle = pt->orbit_vel * dt_frames;
+      pt->x = origin[0] + x * cosf(angle) - y * sinf(angle);
+      pt->y = origin[1] + x * sinf(angle) + y * cosf(angle);
+    }
     if (!isfinite(pt->x) || !isfinite(pt->y) || !isfinite(pt->z)) {
       pt->active = 0u;
       continue;
@@ -1277,6 +1368,7 @@ void rvn_vfx_step(struct rvn_vfx_system *sys, float dt_frames)
           uint32_t est = 0;
           if (rvn_cgsr_find_state(&m->c, "explode", &est)) {
             in->state_idx = est; in->anim_frame = 0.0f; in->prev_frame = -1.0f; in->phase = 2u;
+            in->explode_ticks = 0.0f;
           } else {
             vfx_retire_or_drain(in);
             if (in->active) {
@@ -1296,7 +1388,9 @@ void rvn_vfx_step(struct rvn_vfx_system *sys, float dt_frames)
         if (nframes > 1u)
           in->anim_frame = fminf((float)(nframes - 1u), in->anim_frame + step);
         if (!isfinite(in->anim_frame) || in->anim_frame < 0.0f) in->anim_frame = 0.0f;
-        if (in->prev_frame >= (float)(nframes - 1u)) {
+        if (nframes <= 1u) in->explode_ticks += dt_frames;
+        if ((nframes <= 1u && in->explode_ticks >= 18.0f) ||
+            (nframes > 1u && in->prev_frame >= (float)(nframes - 1u))) {
           vfx_retire_or_drain(in);
           if (in->active) {
             vfx_step_emitters(sys, in, m, dt_frames, 0);
@@ -1314,15 +1408,21 @@ void rvn_vfx_step(struct rvn_vfx_system *sys, float dt_frames)
       if (!isfinite(in->anim_frame) || in->anim_frame < 0.0f) in->anim_frame = 0.0f;
       uint32_t next_st = 0u;
       int advanced = 0;
-      if (!in->loop && nframes > 1u && in->anim_frame >= (float)(nframes - 1u)) {
-        uint32_t st_start = 0u, st_twist = 0u, st_shrink = 0u;
-        int has_twist = rvn_cgsr_find_state(&m->c, "twist", &st_twist);
-        int has_shrink = rvn_cgsr_find_state(&m->c, "shrink", &st_shrink);
-        int has_start = rvn_cgsr_find_state(&m->c, "start", &st_start);
-        if (has_start && has_twist && in->state_idx == st_start) {
-          next_st = st_twist; advanced = 1;
-        } else if (has_twist && has_shrink && in->state_idx == st_twist) {
-          next_st = st_shrink; advanced = 1;
+      if (!in->loop && in->anim_frame >= (float)(nframes - 1u)) {
+        static const char *const chains[][3] = {
+          {"start", "twist", "shrink"}, {"flare", "start", "spark"},
+          {"start", "sparks", "end"}, {"start", "end", NULL}
+        };
+        for (size_t ci = 0; ci < sizeof chains / sizeof chains[0] && !advanced; ++ci) {
+          uint32_t states[3];
+          size_t count = chains[ci][2] ? 3u : 2u;
+          for (size_t j = 0u; j + 1u < count; ++j) {
+            if (rvn_cgsr_find_state(&m->c, chains[ci][j], &states[j]) &&
+                rvn_cgsr_find_state(&m->c, chains[ci][j + 1u], &states[j + 1u]) &&
+                in->state_idx == states[j] && states[j] != states[j + 1u]) {
+              next_st = states[j + 1u]; advanced = 1; break;
+            }
+          }
         }
       }
       if (advanced) {
@@ -1392,7 +1492,11 @@ static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_
     vfx_eval_ramp(ed->alpha, ed->alpha_n, pct, alp_v);
     float rad = vfx_particle_radius(in, ed, pt);
 
-    float rdx = pt->x - (float)wx, rdy = pt->y - (float)wy, rdz = pt->z - (float)wz;
+    for (uint32_t trail = 0u; trail <= ed->num_trails; ++trail) {
+    float step = (float)trail * 0.65f;
+    float rdx = pt->x - pt->vx * step - (float)wx;
+    float rdy = pt->y - pt->vy * step - (float)wy;
+    float rdz = pt->z - pt->vz * step - (float)wz;
     float cx = (float)regx + (rdx - rdy);
     float cy = (float)regy + (0.5f * (rdx + rdy) - rdz);
     float pz = -0.8660254f * (rdx + rdy) - 0.5773503f * rdz;
@@ -1410,16 +1514,23 @@ static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_
         ? m->tex.rgba[ed->part_tex_idx] : NULL;
     uint32_t tw = tr ? m->tex.w[ed->part_tex_idx] : 0u;
     uint32_t th = tr ? m->tex.h[ed->part_tex_idx] : 0u;
-    float a_mul = fminf(1.0f, fmaxf(0.0f, alp_v[0]));
+    float a_mul = fminf(1.0f, fmaxf(0.0f, alp_v[0])) * (1.0f - 0.28f * (float)trail);
 
     for (int32_t py = y0; py <= y1; ++py) {
       float v = ((float)py - (cy - rad)) / (2.0f * rad);
       for (int32_t px = x0; px <= x1; ++px) {
         float u = ((float)px - (cx - rad)) / (2.0f * rad);
+        float sample_v = v;
+        if (pt->rot != 0.0f) {
+          float du = u - 0.5f, dv = v - 0.5f;
+          u = 0.5f + du * cosf(pt->rot) - dv * sinf(pt->rot);
+          sample_v = 0.5f + du * sinf(pt->rot) + dv * cosf(pt->rot);
+          if (u < 0.0f || u > 1.0f || sample_v < 0.0f || sample_v > 1.0f) continue;
+        }
         float sample_rgb[3] = {1.0f, 1.0f, 1.0f}, sa = a_mul;
         if (tr) {
           float tu = ed->part_u0 + u * (ed->part_u1 - ed->part_u0);
-          float tv = ed->part_v0 + v * (ed->part_v1 - ed->part_v0);
+          float tv = ed->part_v0 + sample_v * (ed->part_v1 - ed->part_v0);
           tu = fminf(0.9999f, fmaxf(0.0f, tu));
           tv = fminf(0.9999f, fmaxf(0.0f, tv));
           uint32_t tx = (uint32_t)(tu * (float)tw), ty = (uint32_t)(tv * (float)th);
@@ -1431,7 +1542,7 @@ static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_
           for (unsigned k = 0; k < 3u; ++k) sample_rgb[k] = (float)sp[k] / 255.0f;
           sa *= (float)sp[3] / 255.0f;
         } else {
-          float dx = u * 2.0f - 1.0f, dy = v * 2.0f - 1.0f;
+          float dx = u * 2.0f - 1.0f, dy = sample_v * 2.0f - 1.0f;
           float d = 1.0f - (dx * dx + dy * dy);
           if (d <= 0.0f) continue;
           sa *= d * d;
@@ -1452,7 +1563,7 @@ static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_
         } else {
           unsigned add_max = 0u;
           for (unsigned k = 0; k < 3u; ++k) {
-            unsigned add = (unsigned)(sr[k] * sa * 0.85f + 0.5f);
+            unsigned add = (unsigned)(sr[k] * sa * 0.95f + 0.5f);
             if (add > add_max) add_max = add;
             unsigned sum = (unsigned)dst[k] + add;
             dst[k] = (uint8_t)(sum > 255u ? 255u : sum);
@@ -1462,6 +1573,7 @@ static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_
         }
         if (pz < depth[at]) depth[at] = pz;
       }
+    }
     }
   }
 }
@@ -1537,7 +1649,11 @@ static void vfx_emit_particle_layer(const struct vfx_instance *in, const struct 
     enum rvn_i3d_blend_mode eff = ed->has_part_blend ? ed->part_blend : model_blend;
     if (vfx_blend_is_alpha(eff) != want_alpha) continue;
     if (eff == RVN_I3D_BLEND_LITADDZ || eff == RVN_I3D_BLEND_LITALPHAZ) need_ztest = 1;
-    float rdx = pt->x - (float)wx, rdy = pt->y - (float)wy, rdz = pt->z - (float)wz;
+    for (uint32_t trail = 0u; trail <= ed->num_trails; ++trail) {
+    float step = (float)trail * 0.65f;
+    float rdx = pt->x - pt->vx * step - (float)wx;
+    float rdy = pt->y - pt->vy * step - (float)wy;
+    float rdz = pt->z - pt->vz * step - (float)wz;
     if (!isfinite(rdx) || !isfinite(rdy) || !isfinite(rdz)) continue;
     float px = fminf(4096.0f, fmaxf(-4096.0f, rdx - rdy));
     float py = fminf(4096.0f, fmaxf(-4096.0f, 0.5f * (rdx + rdy) - rdz));
@@ -1548,6 +1664,7 @@ static void vfx_emit_particle_layer(const struct vfx_instance *in, const struct 
     if (x + pad > max_x) max_x = x + pad;
     if (y - pad < min_y) min_y = y - pad;
     if (y + pad > max_y) max_y = y + pad;
+    }
   }
   if (min_x > max_x || min_y > max_y) return;
   if (!vfx_clip_and_cap_bounds(view, vw, vh, wx, wy, wz, &min_x, &min_y, &max_x, &max_y))
@@ -1629,75 +1746,113 @@ static void vfx_emit_pass(struct rvn_vfx_system *sys, const struct vfx_instance 
 
   uint64_t extra_hidden = 0u;
 
-  if (strstr(m->key, "fireball.i3d") && bc >= 2u) {
-    if (bc >= 3u) extra_hidden |= (UINT64_C(1) << 2);
-    for (uint32_t k = 0; k < 2u; ++k) {
-      struct rvn_cgsr_i3d_trs *bone = &sys->bones_scratch[k];
-      bone->t[0] = bone->t[1] = bone->t[2] = 0.0f;
-      bone->s[0] = bone->s[1] = bone->s[2] = 0.72f;
-    }
-    float fb_t = in->elapsed_frames * 0.65f;
-    uint32_t cell = (isfinite(fb_t) && fb_t > 0.0f) ? ((uint32_t)fmodf(fb_t, 15.0f) % 15u) : 0u;
-    sys->uv_rect_scratch[0] = (float)(cell % 4u) * 0.25f;
-    sys->uv_rect_scratch[1] = (float)(cell / 4u) * 0.25f;
-    sys->uv_rect_scratch[2] = 0.25f;
-    sys->uv_rect_scratch[3] = 0.25f;
-    blend = RVN_I3D_BLEND_ADD;
-  } else if (strstr(m->key, "heal.i3d") && bc == 8u) {
-    extra_hidden |= UINT64_C(0xFC);
-    for (uint32_t k = 0; k < 2u; ++k) {
-      struct rvn_cgsr_i3d_trs *bone = &sys->bones_scratch[k];
-      bone->t[0] = bone->t[1] = 0.0f;
-      bone->t[2] = 12.0f;
-      bone->r[2] = in->elapsed_frames * 0.14f;
-      bone->s[0] = bone->s[1] = bone->s[2] = 1.25f;
-    }
-    blend = RVN_I3D_BLEND_ADD;
-  } else if (strstr(m->key, "fireflash.i3d") && bc == 2u) {
-    float es = fminf(1.6f, 0.85f + 0.025f * in->elapsed_frames);
-    for (uint32_t k = 0; k < 2u; ++k) {
-      struct rvn_cgsr_i3d_trs *bone = &sys->bones_scratch[k];
-      bone->t[0] = bone->t[1] = 0.0f;
-      bone->t[2] = 16.0f;
-      bone->s[0] = bone->s[1] = bone->s[2] = es;
-      sys->fade_scratch[k * 4u + 0u] = 2.0f;
-      sys->fade_scratch[k * 4u + 1u] = 1.8f;
-      sys->fade_scratch[k * 4u + 2u] = 1.3f;
-    }
-    blend = RVN_I3D_BLEND_ADD;
-  } else if (strstr(m->key, "cataclysm.i3d") && bc >= 5u) {
-    extra_hidden |= (UINT64_C(1) << 2);
-    struct rvn_cgsr_i3d_trs *bones = sys->bones_scratch;
-    bones[0].t[0] = -22.0f;
-    bones[0].t[1] = 0.0f;
-    bones[0].t[2] = 22.0f;
-    bones[0].s[0] = bones[0].s[1] = bones[0].s[2] = 2.5f;
-    bones[1].t[0] = bones[1].t[1] = bones[1].t[2] = 0.0f;
-    for (uint32_t k = 3u; k <= 4u; ++k) {
-      bones[k].t[0] = bones[k].t[1] = 0.0f;
-      bones[k].t[2] = 18.0f;
-      sys->fade_scratch[k * 4u + 0u] = 1.6f;
-      sys->fade_scratch[k * 4u + 1u] = 1.4f;
-      sys->fade_scratch[k * 4u + 2u] = 1.2f;
-    }
-    blend = RVN_I3D_BLEND_ADD;
-  } else if (strstr(m->key, "sparks.i3d") && bc == 4u) {
+  if (m->emitter_count == 0u) {
+    const char *key = m->key;
     float t = in->elapsed_frames;
-    for (uint32_t k = 0; k < 4u; ++k) {
+    int fireball = strstr(key, "fireball.i3d") != NULL;
+    int ice = strstr(key, "icebolt.i3d") != NULL;
+    int flash = strstr(key, "fireflash.i3d") != NULL;
+    int wind = strstr(key, "firewind.i3d") != NULL;
+    int cone = strstr(key, "firecone.i3d") != NULL;
+    int cat = strstr(key, "cataclysm.i3d") != NULL;
+    int heal = strstr(key, "heal.i3d") || strstr(key, "createfood.i3d") || strstr(key, "cure.i3d");
+    int streamer = strstr(key, "streamer.i3d") != NULL;
+    int drain = strstr(key, "manadrain.i3d") != NULL;
+    int shell = strstr(key, "invisible.i3d") || strstr(key, "mshield.i3d");
+    int rocks = strstr(key, "rocks.i3d") != NULL;
+    int orbit = rocks || strstr(key, "paralize.i3d") || strstr(key, "shriek.i3d");
+    int tornado = strstr(key, "tornado.i3d") != NULL;
+    int puke = strstr(key, "puke.i3d") != NULL;
+    int aura = strstr(key, "aura.i3d") || strstr(key, "fizzle.i3d") || strstr(key, "burnbabyburn.i3d");
+    int sparks = strstr(key, "sparks.i3d") && bc == 4u;
+    int blood = strstr(key, "blood.i3d") && bc == 8u;
+    int procedural = fireball || ice || flash || wind || cone || cat || heal ||
+                     streamer || drain || shell || orbit || tornado || puke || aura || sparks || blood;
+    int burst = in->kind == RVN_VFX_PROJECTILE && in->phase == 2u &&
+                vfx_state_frames(m, in->state_idx) <= 1u;
+    float burst_t = fminf(1.0f, in->explode_ticks / 18.0f);
+    float burst_fade = (1.0f - burst_t) * (1.0f - burst_t) * 1.65f;
+    if (fireball && bc >= 3u) extra_hidden |= UINT64_C(1) << 2;
+    if (cat && bc >= 5u) extra_hidden |= UINT64_C(1) << 2;
+    if (procedural && !rocks && !puke && !blood) blend = RVN_I3D_BLEND_ADD;
+    for (uint32_t k = 0u; procedural && k < bc; ++k) {
       struct rvn_cgsr_i3d_trs *bone = &sys->bones_scratch[k];
-      float ang = (float)k * 1.5707963f + (float)(in->rng & 63u) * 0.05f;
-      bone->t[0] = cosf(ang) * 2.6f * t;
-      bone->t[1] = sinf(ang) * 2.6f * t;
-      bone->t[2] = 16.0f + 2.8f * t - 0.18f * t * t;
-      bone->s[0] = bone->s[1] = bone->s[2] = 1.35f;
-    }
-    blend = RVN_I3D_BLEND_ADD;
-  } else if (strstr(m->key, "blood.i3d") && bc == 8u) {
-    for (uint32_t k = 0; k < 8u; ++k) {
-      sys->bones_scratch[k].t[0] -= 24.0f;
-      sys->bones_scratch[k].s[0] = 1.85f;
-      sys->bones_scratch[k].s[1] = 1.85f;
-      sys->bones_scratch[k].s[2] = 1.85f;
+      float scale = 1.0f, red = 1.0f, green = 1.0f, blue = 1.0f;
+      if (!blood) {
+        bone->t[0] = bone->t[1] = 0.0f;
+        bone->t[2] = 16.0f;
+      }
+      if (fireball) {
+        if (k == 0u) {
+          uint32_t cell = (uint32_t)fmodf(t * 0.65f, 15.0f);
+          sys->uv_rect_scratch[k * 4u] = (float)(cell % 4u) * 0.25f;
+          sys->uv_rect_scratch[k * 4u + 1u] = (float)(cell / 4u) * 0.25f;
+          sys->uv_rect_scratch[k * 4u + 2u] = sys->uv_rect_scratch[k * 4u + 3u] = 0.25f;
+        }
+        scale = burst ? 1.0f + 1.85f * burst_t :
+                (in->phase == 1u ? 0.78f + 0.14f * sinf(t * 0.8f) : 1.0f);
+        red = burst ? burst_fade : 1.35f; green = red * 0.85f; blue = red * 0.65f;
+      } else if (ice) {
+        bone->r[2] = t * 0.25f;
+        scale = burst ? 1.0f + 1.85f * burst_t :
+                (in->phase == 1u ? 0.78f + 0.14f * sinf(t * 0.8f) : 1.0f);
+        red = 1.15f; green = 1.35f; blue = 1.65f;
+        if (burst) { red *= burst_fade / 1.65f; green *= burst_fade / 1.65f; blue *= burst_fade / 1.65f; }
+      } else if (flash) {
+        float life = in->max_ticks ? (float)in->max_ticks : (float)vfx_state_frames(m, in->state_idx);
+        float fade = 1.0f - fminf(1.0f, fmaxf(0.0f, (t - life * 0.5f) / fmaxf(1.0f, life * 0.5f)));
+        scale = 0.85f + 0.04f * t; red = 1.8f * fade; green = 1.5f * fade; blue = fade;
+      } else if (wind || orbit) {
+        float ang = (float)k * 6.2831853f / (float)bc + t * (wind ? 0.26f : 0.22f);
+        float radius = wind ? 10.0f + 18.0f * sinf(fminf(1.0f, t / 24.0f) * 1.5707963f) :
+                              16.0f + 6.0f * sinf(t * 0.15f + (float)k);
+        bone->t[0] = radius * cosf(ang); bone->t[1] = radius * sinf(ang);
+        bone->t[2] = wind ? 12.0f + (float)(k % 3u) * 10.0f + t * 0.6f :
+                            12.0f + (float)(k % 3u) * 8.0f + sinf(t * 0.3f + (float)k) * 6.0f;
+        if (wind) { red = 1.65f; green = 1.45f; blue = 1.25f; }
+      } else if (cone) {
+        bone->t[0] = bc > 1u ? 20.0f * (float)k / (float)(bc - 1u) : 0.0f;
+        scale = 0.9f + 0.03f * t; red = 1.75f; green = 1.45f; blue = 1.15f;
+      } else if (cat) {
+        bone->t[2] = (k == 1u) ? 0.0f : 16.0f + (float)(k % 3u) * 3.0f;
+        scale = (k == 1u) ? (0.72f + 0.025f * t) : (0.85f + 0.015f * t);
+        red = 1.75f; green = 1.5f; blue = 1.2f;
+      } else if (heal) {
+        uint32_t pair = k / 2u;
+        float ang = (float)pair * 1.5707963f + t * 0.14f;
+        bone->t[0] = cosf(ang) * 8.0f;
+        bone->t[1] = sinf(ang) * 8.0f;
+        bone->t[2] = -6.0f + (float)pair * 8.0f + fmodf(t * 0.5f, 10.0f);
+        bone->r[2] = t * 0.18f + (float)pair * 0.8f;
+        scale = 1.0f;
+      } else if (streamer) {
+        bone->t[0] = sinf(t * 0.22f + (float)k) * 10.0f;
+        bone->t[1] = cosf(t * 0.22f + (float)k) * 10.0f; bone->t[2] = 14.0f + (float)k * 4.0f;
+      } else if (drain) {
+        bone->t[2] = 18.0f; scale = 1.15f + 0.18f * sinf(t * 0.35f + (float)k); bone->r[2] = t * 0.22f;
+      } else if (shell) {
+        bone->t[2] = 18.0f; bone->r[2] = t * 0.12f; scale = 1.1f + 0.06f * sinf(t * 0.25f);
+      } else if (tornado) {
+        float ang = t * 0.34f + (float)k * 0.9f, radius = 4.0f + (float)k * 2.5f;
+        bone->t[0] = cosf(ang) * radius; bone->t[1] = sinf(ang) * radius;
+        bone->t[2] = 4.0f + (float)k * 7.0f; bone->r[2] = t * 0.38f + (float)k * 0.5f;
+      } else if (puke) {
+        float tk = fmaxf(0.0f, t - (float)k * 2.0f);
+        bone->t[0] = tk * 1.5f; bone->t[2] = 22.0f + 2.0f * tk - 0.16f * tk * tk; scale = 1.1f;
+      } else if (aura) {
+        bone->t[2] = 14.0f + sinf(t * 0.2f + (float)k) * 3.0f;
+        bone->r[2] = t * 0.16f + (float)k * 0.7f; scale = 1.15f + 0.12f * sinf(t * 0.25f);
+      } else if (sparks) {
+        float ang = (float)k * 1.5707963f + (float)(in->rng & 63u) * 0.05f;
+        bone->t[0] = cosf(ang) * 2.6f * t; bone->t[1] = sinf(ang) * 2.6f * t;
+        bone->t[2] = 16.0f + 2.8f * t - 0.18f * t * t; scale = 1.35f;
+      } else if (blood) {
+        bone->t[0] -= 24.0f; scale = 1.85f;
+      }
+      bone->s[0] = bone->s[1] = bone->s[2] = scale;
+      sys->fade_scratch[k * 4u] = fminf(2.0f, fmaxf(0.0f, red));
+      sys->fade_scratch[k * 4u + 1u] = fminf(2.0f, fmaxf(0.0f, green));
+      sys->fade_scratch[k * 4u + 2u] = fminf(2.0f, fmaxf(0.0f, blue));
     }
   }
 
@@ -1774,11 +1929,17 @@ void rvn_vfx_emit_sprites(struct rvn_vfx_system *sys, const struct rvn_world_vie
       float bdy = (float)((int64_t)in->target_y - (int64_t)in->y);
       float bdz = (float)((int64_t)in->target_z - (int64_t)in->z);
       float bdist = sqrtf(bdx * bdx + bdy * bdy + bdz * bdz);
-      float body_scl = in->scale_mul * fminf(3.0f, fmaxf(0.35f, bdist / 120.0f));
+      float body_scl = in->scale_mul * fmaxf(0.4f, fminf(4.0f, bdist / 96.0f));
       vfx_emit_pass(sys, in, m, in->state_idx, in->anim_frame,
                     in->x, in->y, in->z, in->yaw_rad, body_scl,
                     &in->rgba, &in->depth, &in->buf_cap,
                     view, vw, vh, sprites, sprite_count, max_sprites);
+      if (bdist > 140.0f) {
+        vfx_emit_pass(sys, in, m, in->state_idx, in->anim_frame + 3.0f,
+                      mx, my, mz, in->yaw_rad, body_scl,
+                      &in->aux_rgba[2], &in->aux_depth[2], &in->aux_cap[2],
+                      view, vw, vh, sprites, sprite_count, max_sprites);
+      }
       uint32_t sst = 0u, est = 0u;
       if (rvn_cgsr_find_state(&m->c, "sparks", &sst)) {
         vfx_emit_pass(sys, in, m, sst, in->anim_frame,

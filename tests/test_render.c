@@ -130,6 +130,57 @@ static int zbuf_occlusion_and_lighting_test(void)
   return 0;
 }
 
+static int tiled_light_smoothness_test(void)
+{
+  enum { SIDE = 64 };
+  uint8_t rgba[SIDE * SIDE * 4];
+  uint16_t zbuf[SIDE * SIDE];
+  for (unsigned y = 0; y < SIDE; y++) {
+    for (unsigned x = 0; x < SIDE; x++) {
+      const size_t i = (size_t)y * SIDE + x;
+      rgba[i * 4u] = rgba[i * 4u + 1u] = rgba[i * 4u + 2u] = 160;
+      rgba[i * 4u + 3u] = 255;
+      zbuf[i] = (uint16_t)(200u - (3u * y) / 2u);
+    }
+  }
+  const struct rvn_world_sprite surface = {
+    .w = SIDE, .h = SIDE, .regx = 32, .regy = 32, .regz = 152,
+    .rgba = rgba, .zbuf = zbuf
+  };
+  const struct rvn_world_light light = {
+    .x = 0, .y = 0, .z = 32, .radius = 72,
+    .r = 255, .g = 160, .b = 80, .intensity = 255
+  };
+  struct rvn_scene scene;
+  struct rvn_frame frame;
+  CHECK(rvn_scene_init(&scene, SIDE, SIDE, RVN_SCENE_PATTERN_WORLD) == 0);
+  CHECK(rvn_frame_alloc(&frame, SIDE, SIDE) == 0);
+  scene.world = (struct rvn_world_view){
+    .sprites = &surface, .sprite_count = 1,
+    .lights = &light, .light_count = 1,
+    .gain_cap_x100 = 300u, .diffuse_floor_pct = 48u,
+    .ambient_enable = 1, .ambient_r = 42, .ambient_g = 42, .ambient_b = 56
+  };
+  CHECK(rvn_scene_compose(&scene, &frame) == 0);
+  const unsigned near = frame.px[((size_t)32 * SIDE + 32u) * 4u];
+  const unsigned far = frame.px[((size_t)58 * SIDE + 58u) * 4u];
+  CHECK(far > 0u && near < 255u && far < 255u && near > far + 10u);
+  for (unsigned axis = 0; axis < 2; axis++) {
+    unsigned odd_changes = 0;
+    for (unsigned p = 33; p <= 52; p++) {
+      const size_t i = axis ? (size_t)p * SIDE + 32u : (size_t)32 * SIDE + p;
+      const size_t prev = axis ? i - SIDE : i - 1u;
+      const int delta = (int)frame.px[i * 4u] - (int)frame.px[prev * 4u];
+      CHECK(delta <= 1 && delta >= -8);
+      if ((p & 1u) && delta != 0)
+        odd_changes++;
+    }
+    CHECK(odd_changes >= 2u);
+  }
+  rvn_frame_free(&frame);
+  return 0;
+}
+
 static int pass2a_test(void)
 {
   static const uint8_t rgba[] = {
@@ -263,6 +314,7 @@ int main(void)
 
   rvn_log_init(RVN_LOG_OFF, NULL);
   CHECK(zbuf_occlusion_and_lighting_test() == 0);
+  CHECK(tiled_light_smoothness_test() == 0);
   CHECK(pass2a_test() == 0);
   memset(&a, 0, sizeof a);
   memset(&b, 0, sizeof b);

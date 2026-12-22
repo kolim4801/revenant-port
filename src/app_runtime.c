@@ -108,6 +108,7 @@ static void close_movie(struct rvn_app_runtime *rt)
 static void close_campaign(struct rvn_app_runtime *rt)
 {
     memset(rt->vfx_anchors, 0, sizeof rt->vfx_anchors);
+    memset(rt->pending_spells, 0, sizeof rt->pending_spells);
     rt->vfx_anchor_evict = 0u;
     rt->pending_vfx_count = 0u;
     if (rt->campaign) {
@@ -122,6 +123,7 @@ void rvn_app_runtime_destroy(struct rvn_app_runtime *rt)
     if (!rt)
         return;
     memset(rt->vfx_anchors, 0, sizeof rt->vfx_anchors);
+    memset(rt->pending_spells, 0, sizeof rt->pending_spells);
     rt->vfx_anchor_evict = 0u;
     rt->pending_vfx_count = 0u;
     if (rvn_app_runtime_flush_pending_deaths(rt) != 0)
@@ -541,6 +543,7 @@ static void disable_endless(struct rvn_app_runtime *rt)
     memset(rt->seat_gear_mods, 0, sizeof rt->seat_gear_mods);
     memset(rt->seat_mastery_bonus, 0, sizeof rt->seat_mastery_bonus);
     memset(rt->seat_spell_cooldown, 0, sizeof rt->seat_spell_cooldown);
+    memset(rt->pending_spells, 0, sizeof rt->pending_spells);
     memset(rt->npc_rarity, 0, sizeof rt->npc_rarity);
     memset(rt->npc_elite_mods, 0, sizeof rt->npc_elite_mods);
 }
@@ -1135,15 +1138,41 @@ static int32_t offset_coord(int32_t origin, int32_t offset)
     return clamp_coord((int64_t)origin + offset);
 }
 
+static int spell_is_drain(const struct rvn_spell_def *sdef,
+                          const struct rvn_spell_variant *var)
+{
+    static const char *const names[] = {
+        "Blood Drain", "Vampiric Drain", "Mana Drain",
+        "Priest Mana Drain", "Essence Drain", "YMana Drain", "YManaDrain"
+    };
+    if (!var) return 0;
+    if (strcasecmp(var->effect_name, "manadrain") == 0 ||
+        strcasecmp(var->effect_name, "ymanadrain") == 0)
+        return 1;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if (strcasecmp(var->name, names[i]) == 0 ||
+            (sdef && strcasecmp(sdef->name, names[i]) == 0))
+            return 1;
+    return 0;
+}
+
 static int spell_is_self_target(const struct rvn_spell_def *sdef,
                                 const struct rvn_spell_variant *var)
 {
-    if (!var || var->max_dmg > 0 || var->hit_target)
-        return 0;
-    if (sdef && (sdef->damage_type >= 0 || sdef->poison_chance > 0))
+    if (!var)
         return 0;
     if (strcasecmp(var->name, "charm") == 0 ||
+        (sdef && strcasecmp(sdef->name, "charm") == 0) ||
         strcasecmp(var->effect_name, "paralize1") == 0)
+        return 0;
+    static const char *const names[] = {"Heal", "Advanced healing", "Priest Heal",
+        "HighPriest Heal", "Restore Life", "Revive", "Nourish", "CureP", "Cure Poison"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if (strcasecmp(var->name, names[i]) == 0 ||
+            (sdef && strcasecmp(sdef->name, names[i]) == 0))
+            return 1;
+    if (var->max_dmg > 0 || var->hit_target ||
+        (sdef && (sdef->damage_type >= 0 || sdef->poison_chance > 0)))
         return 0;
     return var->on_caster || var->follow ||
            strcasecmp(var->effect_name, "teleporter") == 0 ||
@@ -1154,6 +1183,71 @@ static int spell_is_self_target(const struct rvn_spell_def *sdef,
            strcasecmp(var->effect_name, "dexterity") == 0 ||
            strcasecmp(var->effect_name, "invisible") == 0 ||
            strcasecmp(var->effect_name, "createfood") == 0;
+}
+
+static void apply_spell_aoe_pulse(struct rvn_app_runtime *rt, uint8_t seat,
+                                  struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
+                                  const struct rvn_char_catalog *chars,
+                                  struct rvn_combatant *combatants, uint32_t combatant_count,
+                                  const struct rvn_combatant *skip_target, uint32_t variant_idx,
+                                  int32_t tx, int32_t ty, int32_t radius, int32_t max_hits,
+                                  int32_t only_target_idx, int64_t bonus_damage, struct rvn_rng *rng)
+{
+    if (max_hits == 0) return;
+    int32_t ci = caster->char_idx >= 0 ? caster->char_idx :
+        (combatants && combatant_count ? combatants[0].char_idx : -1);
+    const struct rvn_char_def *cd = chars && chars->chars && ci >= 0 &&
+        (uint32_t)ci < chars->char_count ? &chars->chars[ci] : NULL;
+    int32_t hits = 0;
+    uint32_t first = only_target_idx >= 1 ? (uint32_t)only_target_idx : 1u;
+    uint32_t end = only_target_idx >= 1 && (uint32_t)only_target_idx < combatant_count
+        ? (uint32_t)only_target_idx + 1u : (only_target_idx < 0 ? combatant_count : 0u);
+    for (uint32_t i = first; combatants && i < end && (only_target_idx >= 1 || radius > 0); ++i) {
+        if (max_hits > 0 && hits >= max_hits)
+            break;
+        struct rvn_combatant *c = &combatants[i];
+        const struct rvn_char_def *d = chars && chars->chars && c->char_idx >= 0 &&
+            (uint32_t)c->char_idx < chars->char_count ? &chars->chars[c->char_idx] : NULL;
+        int64_t dx = (int64_t)c->x - tx, dy = (int64_t)c->y - ty;
+        if (c == caster || c == skip_target || c->is_player || c->hp <= 0 ||
+            c->state == RVN_COMBAT_DEAD || (cd && (!d || !rvn_char_is_hostile(cd, d, 0))) ||
+            (only_target_idx < 0 && (llabs(dx) > radius || llabs(dy) > radius ||
+            dx * dx > (int64_t)radius * radius - dy * dy)))
+            continue;
+        if (rt->campaign && rt->campaign->spells.variant_count > 0 &&
+            variant_idx < rt->campaign->spells.variant_count) {
+            const struct rvn_spell_variant *v = &rt->campaign->spells.variants[variant_idx];
+            int32_t saved_mana = caster->mana;
+            uint32_t saved_cd = sheet ? sheet->spell_cooldown : 0u;
+            char saved_anim[sizeof caster->anim_state];
+            memcpy(saved_anim, caster->anim_state, sizeof saved_anim);
+            int32_t min_mana = v->mana_cost > 0 ? v->mana_cost : 0;
+            int32_t temp_mana = saved_mana < min_mana ? min_mana : saved_mana;
+            caster->mana = temp_mana;
+            if (sheet) sheet->spell_cooldown = 0u;
+            int rc = rvn_spell_cast(caster, sheet, c, NULL, &rt->campaign->spells,
+                                    variant_idx, &rt->campaign->chars, rng, NULL);
+            int32_t mana_delta = rc == 0 ? caster->mana - (temp_mana - min_mana) : 0;
+            caster->mana = saved_mana;
+            if (mana_delta > 0) {
+                int32_t cap = caster->max_mana > 0 ? caster->max_mana : INT32_MAX;
+                int64_t mana = (int64_t)saved_mana + mana_delta;
+                caster->mana = mana > cap ? cap : (int32_t)mana;
+            }
+            if (sheet) sheet->spell_cooldown = saved_cd;
+            memcpy(caster->anim_state, saved_anim, sizeof saved_anim);
+            if (seat > 0 && mana_delta > 0)
+                rt->coop.seats[seat].mana = caster->mana;
+        }
+        if (bonus_damage > 0 && c->hp > 0) {
+            c->hp = c->hp > bonus_damage ? (int32_t)(c->hp - bonus_damage) : 0;
+            if (c->hp == 0) {
+                c->state = RVN_COMBAT_DEAD;
+                memcpy(c->anim_state, "death", sizeof "death");
+            }
+        }
+        ++hits;
+    }
 }
 
 int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd *cmd,
@@ -1284,24 +1378,64 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
         struct rvn_combatant *target =
             nearest_enemy_from(chars, combatants, combatant_count, caster, 320);
         const int is_self_spell = spell_is_self_target(sdef, var);
-        if (!target && !is_self_spell) {
+        if (!target && !is_self_spell && spell_is_drain(sdef, var)) {
             rt->seat_spell_cooldown[seat] = 18;
             snprintf(rt->toast, sizeof rt->toast, "NO SPELL TARGET");
             rt->toast_ticks = 30;
             return 1;
         }
-        struct rvn_combatant *spell_target = (is_self_spell || !target) ? caster : target;
+        const int is_aoe = var && (var->multiple_targets || var->radius >= 60 || var->range_dmg_radius > 0);
+        const int delayed_cast = (!is_self_spell && var && var->wait_delay > 0);
+        uint32_t init_pulses = (var && var->range_dmg_ticks > 0) ? (var->hits > 0 ? (uint32_t)(var->hits > 8 ? 8 : var->hits) : 3u) : 1u;
+        const int needs_pending_slot = (!is_self_spell && var && (var->wait_delay > 0 || var->range_dmg_ticks > 0) && (is_aoe || target) && (delayed_cast || init_pulses > 1u));
+        uint32_t pending_slot = RVN_APP_MAX_PENDING_SPELLS;
+        if (needs_pending_slot) {
+            for (uint32_t s = 0; s < RVN_APP_MAX_PENDING_SPELLS; ++s) {
+                if (!rt->pending_spells[s].active) { pending_slot = s; break; }
+            }
+            if (pending_slot == RVN_APP_MAX_PENDING_SPELLS) {
+                snprintf(rt->toast, sizeof rt->toast, "TOO MANY ACTIVE SPELLS");
+                rt->toast_ticks = 30;
+                return 1;
+            }
+        }
+        int32_t fdx = 0, fdy = 0;
+        rvn_nav_facing_unit((enum rvn_facing)caster->facing, &fdx, &fdy);
+        int32_t step = fdx && fdy ? 127 : 180;
+        int32_t vx = clamp_coord((int64_t)caster->x + fdx * step);
+        int32_t vy = clamp_coord((int64_t)caster->y + fdy * step);
+        struct rvn_combatant dummy = {.x = vx, .y = vy, .z = caster->z, .hp = 1000};
+        struct rvn_combatant *spell_target = is_self_spell ? caster : (target ? target : &dummy);
+        struct rvn_combatant *cast_target = delayed_cast ? &dummy : spell_target;
+        int32_t tx = spell_target->x, ty = spell_target->y;
         struct rvn_char_sheet *sheet = seat == 0 && rt->campaign ? &rt->campaign->sheet : NULL;
         int64_t damage = 28 + rt->seat_mastery_bonus[seat].spell_chain_pct / 2;
         if (rt->campaign && rt->campaign->spells.variant_count > 0) {
-            if (rvn_spell_cast(caster, sheet, spell_target, NULL, &rt->campaign->spells,
-                               variant_idx, &rt->campaign->chars, rng, NULL) != 0)
+            int32_t old_hp = caster->hp;
+            int32_t old_mana = caster->mana;
+            enum rvn_combat_state old_state = caster->state;
+            char old_anim[sizeof caster->anim_state];
+            memcpy(old_anim, caster->anim_state, sizeof old_anim);
+            if (rvn_spell_cast(caster, sheet, cast_target, cast_target == caster ? sheet : NULL,
+                               &rt->campaign->spells, variant_idx, &rt->campaign->chars,
+                               rng, NULL) != 0)
                 return 1;
+            if (cast_target == &dummy) {
+                if (caster->hp > old_hp) caster->hp = old_hp;
+                int32_t cost = var && var->mana_cost > 0 ? var->mana_cost : 0;
+                caster->mana = old_mana - cost;
+            }
+            if (is_self_spell && caster->hp < old_hp) {
+                caster->hp = old_hp;
+                caster->state = old_state;
+                if (caster->hp > 0 && strcmp(caster->anim_state, "death") == 0)
+                    memcpy(caster->anim_state, old_anim, sizeof old_anim);
+            }
             damage = 0;
         }
 
         struct rvn_endless_proc_event ev = {0};
-        if (rt->endless_ready) {
+        if (rt->endless_ready && (target || is_self_spell)) {
             int32_t scaled = 0;
             rvn_endless_combat_on_spell(1, &rt->seat_gear_mods[seat], caster, sheet, 28,
                                        rng, &scaled, &ev);
@@ -1309,8 +1443,55 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
             ++rt->total_procs;
             rvn_endless_grant_xp(&rt->hero[seat], 450, NULL);
         }
-        if (damage > 0 && spell_target != caster)
+        if (!delayed_cast && damage > 0 && spell_target != caster) {
             spell_target->hp = spell_target->hp > damage ? (int32_t)(spell_target->hp - damage) : 0;
+            if (spell_target->hp == 0) {
+                spell_target->state = RVN_COMBAT_DEAD;
+                memcpy(spell_target->anim_state, "death", sizeof "death");
+            }
+        }
+        int32_t aoe_radius = var ? (var->radius > var->range_dmg_radius ? var->radius : var->range_dmg_radius) : 0;
+        int32_t secondary_hits = (var && var->multiple_targets && var->hits > 0) ? (target ? var->hits - 1 : var->hits) : -1;
+        int32_t pulse_max_hits = is_aoe ? ((var && var->multiple_targets && var->hits > 0) ? var->hits : -1) : 1;
+        if (var && var->multiple_targets && aoe_radius <= 0) aoe_radius = 192;
+        if (!is_aoe) aoe_radius = aoe_radius > 0 ? aoe_radius : 64;
+        else if (delayed_cast && aoe_radius <= 0) aoe_radius = 128;
+        if (!is_self_spell && var && (var->wait_delay > 0 || var->range_dmg_ticks > 0) &&
+            (is_aoe || target)) {
+            uint32_t pulses = init_pulses;
+            if (!delayed_cast) {
+                if (is_aoe)
+                    apply_spell_aoe_pulse(rt, seat, caster, sheet, chars, combatants, combatant_count,
+                                          spell_target, variant_idx, tx, ty, aoe_radius,
+                                          secondary_hits, -1, damage, rng);
+                if (pulses > 0u) --pulses;
+            }
+            if (pulses > 0u && pending_slot < RVN_APP_MAX_PENDING_SPELLS) {
+                struct rvn_app_pending_spell *ps = &rt->pending_spells[pending_slot];
+                *ps = (struct rvn_app_pending_spell){
+                    .active = 1u, .seat = seat, .variant_idx = variant_idx,
+                    .tx = tx, .ty = ty, .radius = aoe_radius,
+                    .max_hits = pulse_max_hits,
+                    .target_idx = (!is_aoe && target && combatants && target >= combatants &&
+                                   (size_t)(target - combatants) < combatant_count)
+                        ? (int32_t)(target - combatants) : -1,
+                    .delay_ticks = var->wait_delay > 0 ? (uint32_t)var->wait_delay : (uint32_t)var->range_dmg_ticks,
+                    .interval_ticks = var->range_dmg_ticks > 0 ? (uint32_t)var->range_dmg_ticks : 0u,
+                    .remaining_pulses = pulses,
+                    .bonus_damage = delayed_cast ? damage : 0
+                };
+                if (!is_aoe && target) {
+                    ps->has_target_identity = 1u;
+                    ps->target_world_entity = target->world_entity;
+                    ps->target_char_idx = target->char_idx;
+                    snprintf(ps->target_name, sizeof ps->target_name, "%s", target->name);
+                }
+            }
+        } else if (!is_self_spell && is_aoe) {
+            apply_spell_aoe_pulse(rt, seat, caster, sheet, chars, combatants, combatant_count,
+                                  spell_target, variant_idx, tx, ty, aoe_radius,
+                                  secondary_hits, -1, damage, rng);
+        }
         sync_combatant_hp(rt, combatants, combatant_count);
         if (seat > 0)
             rt->coop.seats[seat].mana = caster->mana;
@@ -1324,13 +1505,14 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
         vp.x = clamp_vfx_coord((int64_t)anchor->x + (var ? (int64_t)var->pos_x : 0));
         vp.y = clamp_vfx_coord((int64_t)anchor->y + (var ? (int64_t)var->pos_y : 0));
         vp.z = clamp_vfx_coord((int64_t)anchor->z + (var ? (int64_t)var->pos_z : 0) +
+               (var ? (int64_t)var->height : 0) +
                ((vmode == RVN_SPELL_VFX_PROJECTILE || vmode == RVN_SPELL_VFX_BEAM) ? 32 : 8));
         vp.target_x = spell_target->x;
         vp.target_y = spell_target->y;
         vp.target_z = clamp_vfx_coord((int64_t)spell_target->z + 32);
         vp.scale_mul = 1.0f;
         vp.frame_rate = 1.0f;
-        if (var && (var->follow || var->attach) && (vmode == RVN_SPELL_VFX_NORMAL || vmode == RVN_SPELL_VFX_CASTER)) {
+        if (var && (var->follow || var->attach || var->attach_multiple) && (vmode == RVN_SPELL_VFX_NORMAL || vmode == RVN_SPELL_VFX_CASTER) && anchor != &dummy) {
             const int is_seat = (anchor == caster);
             uint32_t seat_or_idx = 0u;
             int valid_anchor = 0;
@@ -1377,12 +1559,14 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
                     .variant_idx = variant_idx,
                     .off_x = var->pos_x,
                     .off_y = var->pos_y,
-                    .off_z = clamp_vfx_coord((int64_t)var->pos_z + 8)
+                    .off_z = clamp_vfx_coord((int64_t)var->pos_z + var->height + 8)
                 };
             }
         }
         if (var && var->duration_ticks > 0u)
-            vp.max_ticks = var->duration_ticks > 150u ? 150u : var->duration_ticks;
+            vp.max_ticks = var->duration_ticks > 300u ? 300u : var->duration_ticks;
+        if (var && var->duration_ticks > 120u)
+            vp.loop = 1u;
         if (sdef && (sdef->light_rgb[0] || sdef->light_rgb[1] || sdef->light_rgb[2])) {
             vp.has_light = 1u;
             vp.light_r = sdef->light_rgb[0];
@@ -1392,7 +1576,43 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
             vp.light_radius = 240u;
             vp.light_mult = sdef->light_mult ? sdef->light_mult : 20u;
         }
+        if (var && var->attach_multiple && vp.tag[0]) {
+            int shin = strstr(var->attach_bone_a, "shin") != NULL;
+            int offset = shin ? 8 : 10;
+            int zoff = shin ? 10 : 36;
+            unsigned first = 0;
+            if (sscanf(vp.tag, "sp_anchor_%u", &first) == 1 && first < 16u) {
+                rt->vfx_anchors[first].off_x = clamp_vfx_coord((int64_t)var->pos_x - offset);
+                rt->vfx_anchors[first].off_z = clamp_vfx_coord((int64_t)var->pos_z + var->height + zoff);
+                vp.x = clamp_vfx_coord((int64_t)anchor->x + rt->vfx_anchors[first].off_x);
+                vp.z = clamp_vfx_coord((int64_t)anchor->z + rt->vfx_anchors[first].off_z);
+                if (var->duration_ticks) vp.loop = 1u;
+                rvn_app_runtime_queue_vfx(rt, &vp);
+                size_t second = 16u;
+                for (size_t i = 0; i < 16u; ++i)
+                    if (!rt->vfx_anchors[i].active) { second = i; break; }
+                if (second == 16u) second = (first + 1u) % 16u;
+                rt->vfx_anchors[second] = rt->vfx_anchors[first];
+                rt->vfx_anchors[second].off_x = clamp_vfx_coord((int64_t)var->pos_x + offset);
+                vp.x = clamp_vfx_coord((int64_t)anchor->x + rt->vfx_anchors[second].off_x);
+                snprintf(vp.tag, sizeof vp.tag, "sp_anchor_%u", (unsigned)second);
+            }
+        }
         rvn_app_runtime_queue_vfx(rt, &vp);
+        if ((var && (strcasecmp(var->name, "Meteor Storm") == 0 || strcasecmp(var->name, "Priest Meteor Storm") == 0)) ||
+            (sdef && strcasecmp(sdef->name, "Meteor Storm") == 0)) {
+            static const int8_t offsets[6][2] = {{0, 0}, {45, 0}, {30, 52}, {-30, 52}, {-60, 0}, {0, -90}};
+            struct rvn_vfx_spawn_params meteor = {0};
+            snprintf(meteor.model_path, sizeof meteor.model_path, "Imagery/Magic/comet.I3D");
+            meteor.max_ticks = 90u;
+            meteor.scale_mul = meteor.frame_rate = 1.0f;
+            for (unsigned k = 0; k < 6u; ++k) {
+                meteor.x = clamp_vfx_coord((int64_t)tx + offsets[k][0]);
+                meteor.y = clamp_vfx_coord((int64_t)ty + offsets[k][1]);
+                meteor.z = clamp_vfx_coord((int64_t)caster->z + 100 + k * 24);
+                rvn_app_runtime_queue_vfx(rt, &meteor);
+            }
+        }
         if (var && var->play_sfx[0])
             rvn_app_runtime_play_effect_wav(rt, var->play_sfx);
         rvn_app_runtime_play_sfx(rt, RVN_SFX_CAST);
@@ -1807,6 +2027,34 @@ fallback:
     }
 }
 
+static int32_t resolve_pending_target_idx(const struct rvn_app_pending_spell *ps,
+                                          const struct rvn_combatant *combatants,
+                                          uint32_t combatant_count)
+{
+    if (!ps->has_target_identity) return -1;
+    if (!combatants || combatant_count <= 1u) return 0;
+    if (ps->target_world_entity != 0u) {
+        for (uint32_t i = 1u; i < combatant_count; ++i) {
+            const struct rvn_combatant *c = &combatants[i];
+            if (c->world_entity == ps->target_world_entity &&
+                c->char_idx == ps->target_char_idx &&
+                strcmp(c->name, ps->target_name) == 0 &&
+                !c->is_player && c->hp > 0 && c->state != RVN_COMBAT_DEAD)
+                return (int32_t)i;
+        }
+        return 0;
+    }
+    if (ps->target_idx >= 1 && (uint32_t)ps->target_idx < combatant_count) {
+        const struct rvn_combatant *c = &combatants[ps->target_idx];
+        if (c->world_entity == 0u &&
+            c->char_idx == ps->target_char_idx &&
+            strcmp(c->name, ps->target_name) == 0 &&
+            !c->is_player && c->hp > 0 && c->state != RVN_COMBAT_DEAD)
+            return ps->target_idx;
+    }
+    return 0;
+}
+
 void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
                           const struct rvn_walkmap *wm_opt,
                           struct rvn_combatant *combatants, uint32_t combatant_count,
@@ -1835,6 +2083,37 @@ void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
             --rt->seat_spell_cooldown[s];
     if (rt->campaign && rt->campaign->sheet.spell_cooldown)
         --rt->campaign->sheet.spell_cooldown;
+    for (uint32_t i = 0; i < RVN_APP_MAX_PENDING_SPELLS; ++i) {
+        struct rvn_app_pending_spell *ps = &rt->pending_spells[i];
+        if (!ps->active) continue;
+        int32_t resolved = -1;
+        if (ps->has_target_identity) {
+            resolved = resolve_pending_target_idx(ps, combatants, combatant_count);
+            if (resolved <= 0) {
+                ps->active = 0u;
+                continue;
+            }
+            ps->target_idx = resolved;
+        }
+        if (ps->delay_ticks > 1u) { --ps->delay_ticks; continue; }
+        struct rvn_combatant *caster = ps->seat == 0 ?
+            (combatants && combatant_count ? &combatants[0] : NULL) :
+            (ps->seat < RVN_ENDLESS_MAX_SEATS ? &rt->coop_combatants[ps->seat] : NULL);
+        if (!caster || caster->hp <= 0 || caster->state == RVN_COMBAT_DEAD) {
+            ps->active = 0u;
+            continue;
+        }
+        apply_spell_aoe_pulse(rt, ps->seat, caster,
+                              ps->seat == 0 && rt->campaign ? &rt->campaign->sheet : NULL,
+                              rt->char_catalog && rt->char_catalog->chars ? rt->char_catalog :
+                                  (rt->campaign ? &rt->campaign->chars : NULL),
+                              combatants, combatant_count, NULL, ps->variant_idx, ps->tx, ps->ty,
+                              ps->radius, ps->max_hits, resolved, ps->bonus_damage, rng);
+        sync_combatant_hp(rt, combatants, combatant_count);
+        --ps->remaining_pulses;
+        if (ps->remaining_pulses == 0u) ps->active = 0u;
+        else ps->delay_ticks = ps->interval_ticks > 0u ? ps->interval_ticks : 1u;
+    }
     struct rvn_combatant *player = combatants && combatant_count ? &combatants[0] : NULL;
     if (!player)
         rt->last_player_hits_landed = 0;

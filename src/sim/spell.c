@@ -233,6 +233,11 @@ int rvn_spell_catalog_load_buf(const uint8_t *buf, size_t len, struct rvn_spell_
                     else if ((IS(0, "PLAY") || IS(0, "PLAYONCE")) && n->tok_count > 1) COPY(v->play_sfx, 1);
                     else if (IS(0, "RADIUS")) v->radius = (int32_t)NUM(1, n->tok_count);
                     else if (IS(0, "HITS")) v->hits = (int32_t)NUM(1, n->tok_count);
+                    else if (IS(0, "WAIT") && n->tok_count > 1) v->wait_delay = (int32_t)NUM(1, n->tok_count);
+                    else if (IS(0, "RANGEDAMAGE") && n->tok_count >= 3) {
+                        v->range_dmg_radius = (int32_t)NUM(1, 2);
+                        v->range_dmg_ticks = (int32_t)NUM(2, n->tok_count);
+                    }
                     else if (IS(0, "DURATION") && n->tok_count > 1) {
                         int64_t dv = NUM(1, n->tok_count);
                         v->duration_ticks = dv > 0 ? (uint32_t)spell_clamp(dv, 0, 100000) : 0u;
@@ -244,7 +249,11 @@ int rvn_spell_catalog_load_buf(const uint8_t *buf, size_t len, struct rvn_spell_
                     else if (IS(0, "FOLLOW")) v->follow = n->tok_count > 1 ? NUM(1, n->tok_count) != 0 : 1u;
                     else if (IS(0, "ONCASTER")) v->on_caster = n->tok_count > 1 ? NUM(1, n->tok_count) != 0 : 1u;
                     else if (IS(0, "ATTACH")) v->attach = 1u;
-                    else if (IS(0, "ATTACHMULTIPLE")) v->attach_multiple = 1u;
+                    else if (IS(0, "ATTACHMULTIPLE")) {
+                        v->attach_multiple = 1u;
+                        if (n->tok_count > 1) COPY(v->attach_bone_a, 1);
+                        if (n->tok_count > 2) COPY(v->attach_bone_b, 2);
+                    }
                     else if (IS(0, "MULTIPLETARGETS")) v->multiple_targets = 1u;
                 }
             }
@@ -318,7 +327,7 @@ int rvn_spell_resolve_vfx(const struct rvn_spell_def *s_opt,
         {"regeneration", "Imagery/Magic/regen.i3d", RVN_SPELL_VFX_CASTER},
         {"dexterity", "Imagery/Magic/dexterity.I3D", RVN_SPELL_VFX_CASTER},
         {"funnel", "Imagery/Magic/funnel.i3d", RVN_SPELL_VFX_NORMAL},
-        {"tornado", "Imagery/Magic/funnel.i3d", RVN_SPELL_VFX_NORMAL},
+        {"tornado", "Imagery/Magic/tornado.i3d", RVN_SPELL_VFX_NORMAL},
         {"paralize1", "Imagery/Magic/paralize.i3d", RVN_SPELL_VFX_NORMAL},
         {"firewind", "Imagery/Magic/firewind.i3d", RVN_SPELL_VFX_NORMAL},
         {"firecone", "Imagery/Magic/firecone.i3d", RVN_SPELL_VFX_NORMAL},
@@ -430,6 +439,8 @@ uint64_t rvn_spell_catalog_hash(const struct rvn_spell_catalog *cat)
         U32(v->spell_idx); U32(v->variant_type); U32(v->mana_cost); U32(v->wait_ticks);
         U32(v->min_dmg); U32(v->max_dmg); U32(v->req_skill); U32(v->height);
         U32(v->loop_ticks); U32(v->radius); U32(v->hits);
+        U32(v->wait_delay); U32(v->range_dmg_radius); U32(v->range_dmg_ticks);
+        STR(v->attach_bone_a); STR(v->attach_bone_b);
         BYTE(v->facing_req); BYTE(v->hit_target); BYTE(v->follow);
     }
 #undef BYTE
@@ -688,6 +699,18 @@ int rvn_spell_cast(struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
         return -1;
 
     const struct rvn_spell_def *sp = &cat->spells[v->spell_idx];
+    #define MATCH(label) (spell_eq(v->name, (label)) || spell_eq(sp->name, (label)))
+    int revive = MATCH("Restore Life") || MATCH("Revive");
+    int healing = revive || MATCH("Heal") || MATCH("Advanced healing") ||
+                  MATCH("Priest Heal") || MATCH("HighPriest Heal") || MATCH("Nourish");
+    int cure = MATCH("CureP") || MATCH("Cure Poison");
+    int life_drain = MATCH("Blood Drain") || MATCH("Vampiric Drain");
+    int mana_drain = MATCH("Mana Drain") || MATCH("Priest Mana Drain") ||
+                     MATCH("Essence Drain") || MATCH("YMana Drain") || MATCH("YManaDrain");
+    #undef MATCH
+    if ((healing || cure) && !revive &&
+        (target->hp <= 0 || target->state == RVN_COMBAT_DEAD))
+        return -1;
     caster->mana -= v->mana_cost;
     if (sheet) sheet->spell_cooldown = v->wait_ticks > 0 ? (uint32_t)v->wait_ticks : 10u;
     spell_copy(caster->anim_state, sizeof(caster->anim_state),
@@ -699,13 +722,33 @@ int rvn_spell_cast(struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
         damage += span > UINT32_MAX ? (int64_t)(uint32_t)(rvn_rng_next(rng) >> 32)
                                    : (int64_t)rvn_rng_below(rng, (uint32_t)span);
     }
+    int32_t dmg = spell_clamp(damage, 0, INT32_MAX);
+    if (healing || cure) {
+        if (cure && target_sheet) target_sheet->poison_ticks = 0;
+        target->hp = spell_clamp((int64_t)target->hp + dmg, 0,
+                                 target->max_hp > 0 ? target->max_hp : INT32_MAX);
+        if (revive && target->state == RVN_COMBAT_DEAD && target->hp > 0) {
+            target->state = RVN_COMBAT_IDLE;
+            spell_copy(target->anim_state, sizeof(target->anim_state), "stand");
+        }
+        if (out_damage) *out_damage = cure ? 0 : dmg;
+        return 0;
+    }
     const struct rvn_char_def *def_char = rvn_char_catalog_find(chars, target->name);
     if (def_char && sp->damage_type >= 0 && sp->damage_type < 10) {
         int32_t resistance = def_char->damage_mods[sp->damage_type];
         damage = resistance >= 100 ? 0 : damage * (100 - (int64_t)resistance) / 100;
     }
-    int32_t dmg = spell_clamp(damage, 0, INT32_MAX);
+    dmg = spell_clamp(damage, 0, INT32_MAX);
+    int32_t old_hp = target->hp;
     target->hp = spell_clamp((int64_t)target->hp - dmg, 0, INT32_MAX);
+    int32_t dealt = old_hp > target->hp ? old_hp - target->hp : 0;
+    if (life_drain)
+        caster->hp = spell_clamp((int64_t)caster->hp + dealt / 2, 0,
+                                 caster->max_hp > 0 ? caster->max_hp : INT32_MAX);
+    if (mana_drain)
+        caster->mana = spell_clamp((int64_t)caster->mana + dealt / 2, 0,
+                                   caster->max_mana > 0 ? caster->max_mana : INT32_MAX);
     if (!target->hp) {
         target->state = RVN_COMBAT_DEAD;
         spell_copy(target->anim_state, sizeof(target->anim_state), "death");

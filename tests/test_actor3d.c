@@ -42,6 +42,61 @@ static void check_shortest_arc_euler_blend(void)
     CHECK(fabsf(out.r[2]) > 3.0f);
 }
 
+/* Independent double-precision quaternion reference for Rz * Ry * Rx. */
+static void reference_quat(const float r[3], double q[4])
+{
+    const double cx = cos(r[0] * 0.5), sx = sin(r[0] * 0.5);
+    const double cy = cos(r[1] * 0.5), sy = sin(r[1] * 0.5);
+    const double cz = cos(r[2] * 0.5), sz = sin(r[2] * 0.5);
+    q[0] = sx * cy * cz - cx * sy * sz;
+    q[1] = cx * sy * cz + sx * cy * sz;
+    q[2] = cx * cy * sz - sx * sy * cz;
+    q[3] = cx * cy * cz + sx * sy * sz;
+}
+
+static void check_rotation_midpoint(const struct rvn_cgsr_i3d_trs *a,
+                                    const struct rvn_cgsr_i3d_trs *b)
+{
+    struct rvn_cgsr_i3d_trs out = {0};
+    double qa[4], qb[4], actual[4], midpoint[4], dot = 0.0, len = 0.0;
+    reference_quat(a->r, qa);
+    reference_quat(b->r, qb);
+    for (unsigned i = 0; i < 4u; ++i) dot += qa[i] * qb[i];
+    /* Normalized shortest-arc sum is the exact SLERP midpoint. */
+    for (unsigned i = 0; i < 4u; ++i) {
+        midpoint[i] = qa[i] + (dot < 0.0 ? -qb[i] : qb[i]);
+        len += midpoint[i] * midpoint[i];
+    }
+    rvn_cgsr_i3d_blend_trs(a, b, 1u, 0.5f, &out);
+    reference_quat(out.r, actual);
+    dot = 0.0;
+    for (unsigned i = 0; i < 4u; ++i) dot += midpoint[i] * actual[i] / sqrt(len);
+    /* Quaternion dot gives the relative rotation matrix's angular error. */
+    CHECK(2.0 * acos(fmin(1.0, fabs(dot))) < 0.017453292519943295);
+}
+
+static void check_synthetic_blend_regressions(void)
+{
+    struct rvn_cgsr invalid = {0};
+    struct rvn_cgsr_i3d_trs a = {
+        .t = { -4.0f, 2.0f, 8.0f }, .r = { 0.0f, -1.5707963f, 0.0f },
+        .s = { 1.0f, 2.0f, 3.0f }
+    };
+    struct rvn_cgsr_i3d_trs b = {
+        .t = { 8.0f, -6.0f, 4.0f }, .r = { 2.8f, -1.5707963f, -2.8f },
+        .s = { 3.0f, 4.0f, 5.0f }
+    };
+    struct rvn_cgsr_i3d_trs out = {0};
+    CHECK(rvn_cgsr_i3d_state_closes_loop(NULL, 0u) == 0);
+    CHECK(rvn_cgsr_i3d_state_closes_loop(&invalid, 0u) == 0);
+    check_rotation_midpoint(&a, &b);
+    rvn_cgsr_i3d_blend_trs(&a, &b, 1u, 0.25f, &out);
+    for (unsigned i = 0; i < 3u; ++i) {
+        CHECK(fabsf(out.t[i] - (0.75f * a.t[i] + 0.25f * b.t[i])) < 0.00001f);
+        CHECK(fabsf(out.s[i] - (0.75f * a.s[i] + 0.25f * b.s[i])) < 0.00001f);
+    }
+}
+
 static void check_shadow_sprite(void)
 {
     struct rvn_actor3d_cache *cache = rvn_actor3d_cache_create(NULL);
@@ -270,6 +325,48 @@ static void check_hud_render(struct rvn_hud_art *art,
     rvn_frame_free(&fb);
 }
 
+static void check_locke_regressions(const struct rvn_cgsr *c, uint32_t walkf_idx)
+{
+    const uint32_t count = rvn_cgsr_i3d_object_count(c);
+    struct rvn_cgsr_i3d_trs *a = calloc(count, sizeof *a);
+    struct rvn_cgsr_i3d_trs *b = calloc(count, sizeof *b);
+    uint32_t slam, runf, actual = 0;
+    CHECK(count > 20u && a != NULL && b != NULL);
+    CHECK(rvn_cgsr_find_state(c, "impyhagoroslam", &slam) == 1);
+    CHECK(rvn_cgsr_i3d_state_frame_count(c, slam) > 39u);
+    CHECK(rvn_cgsr_i3d_eval_trs(c, slam, 38.0f, 0, a, count, &actual) == RVN_CGSR_OK);
+    CHECK(actual > 20u);
+    CHECK(rvn_cgsr_i3d_eval_trs(c, slam, 39.0f, 0, b, count, &actual) == RVN_CGSR_OK);
+    CHECK(actual > 20u);
+    CHECK(fabsf(a[20].t[2] - 167.262f) < 1.0f && fabsf(b[20].t[2] - 124.750f) < 1.0f);
+    CHECK(fabsf(b[20].t[0] - a[20].t[0]) < 25.0f && fabsf(b[20].t[1] - a[20].t[1]) < 50.0f);
+    const uint32_t slam_frames = rvn_cgsr_i3d_state_frame_count(c, slam);
+    for (uint32_t f = 0; f + 1u < slam_frames; ++f) {
+        CHECK(rvn_cgsr_i3d_eval_trs(c, slam, (float)f, 0, a, count, &actual) == RVN_CGSR_OK);
+        CHECK(rvn_cgsr_i3d_eval_trs(c, slam, (float)(f + 1u), 0, b, count, &actual) == RVN_CGSR_OK);
+        for (unsigned i = 0; i < 3u; ++i)
+            CHECK(fabsf(b[20].t[i] - a[20].t[i]) < 70.0f);
+    }
+    CHECK(rvn_cgsr_find_state(c, "runf", &runf) == 1);
+    CHECK(rvn_cgsr_i3d_state_closes_loop(c, walkf_idx) == 1);
+    CHECK(rvn_cgsr_i3d_state_closes_loop(c, runf) == 0);
+    const char *transitions[][2] = {
+        { "walk", "walkf" }, { "walkf", "runf" }, { "combat", "swing" }
+    };
+    for (size_t i = 0; i < sizeof transitions / sizeof transitions[0]; ++i) {
+        uint32_t from, to;
+        CHECK(rvn_cgsr_find_state(c, transitions[i][0], &from) == 1);
+        CHECK(rvn_cgsr_find_state(c, transitions[i][1], &to) == 1);
+        CHECK(rvn_cgsr_i3d_eval_trs(c, from, 0.0f, 0, a, count, &actual) == RVN_CGSR_OK);
+        CHECK(actual > 20u);
+        CHECK(rvn_cgsr_i3d_eval_trs(c, to, 0.0f, 0, b, count, &actual) == RVN_CGSR_OK);
+        CHECK(actual > 20u);
+        check_rotation_midpoint(&a[20], &b[20]);
+    }
+    free(b);
+    free(a);
+}
+
 static void check_owner_assets(const char *owner_dir)
 {
     struct rvn_vfs *vfs = calloc(1, sizeof *vfs);
@@ -295,6 +392,7 @@ static void check_owner_assets(const char *owner_dir)
     uint32_t walkf_idx = 0, combat_idx = 0, combatf_idx = 0;
     int loop_stand = 0, loop_walk = 0, loop_cw = 0, loop_cs = 0;
     CHECK(rvn_cgsr_find_state(&locke_c, "walkf", &walkf_idx) == 1);
+    check_locke_regressions(&locke_c, walkf_idx);
     CHECK(rvn_cgsr_find_state(&locke_c, "combat", &combat_idx) == 1);
     CHECK(rvn_cgsr_find_state(&locke_c, "combatf", &combatf_idx) == 1);
     const uint32_t st_stand = rvn_actor3d_resolve_state(&locke_c, "stand", &loop_stand);
@@ -386,6 +484,7 @@ int main(void)
     rvn_log_init(RVN_LOG_ERROR, NULL);
     check_dialogue_overlay_smoke();
     check_shortest_arc_euler_blend();
+    check_synthetic_blend_regressions();
     check_shadow_sprite();
     check_object_mask();
 

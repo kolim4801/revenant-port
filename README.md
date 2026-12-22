@@ -1,4 +1,4 @@
-# revenantport v0.2.0
+# revenantport v0.2.1
 
 revenantport is a clean-room native 64-bit reimplementation of **Revenant**
 (1999) for Linux x86_64 and ARM64, written in pure C11 with SDL2. It bundles
@@ -6,6 +6,8 @@ revenantport is a clean-room native 64-bit reimplementation of **Revenant**
 
 ## Highlights
 
+- Quaternion SLERP leg and character animations, per-pixel world lightmaps,
+  and full spell and VFX parity.
 - 1:1 1999 retail VFX, including the Keep Summoning `gvortex`, 32+ retail
   spells and 12 talisman combos decoded from CGSR `.i2d` and `.i3d` effects,
   directional combat impacts, and flickering torches.

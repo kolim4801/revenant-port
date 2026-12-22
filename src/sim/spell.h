@@ -44,8 +44,10 @@ enum rvn_spell_vfx_mode {
 struct rvn_spell_variant {
     char name[48], talismans[16], effect_name[48], pattern[24];
     char imagery[64], play_sfx[32];
+    char attach_bone_a[24], attach_bone_b[24];
     int32_t spell_idx, variant_type, mana_cost, wait_ticks, min_dmg, max_dmg;
     int32_t req_skill, height, loop_ticks, radius, hits;
+    int32_t wait_delay, range_dmg_radius, range_dmg_ticks;
     uint32_t duration_ticks;
     int16_t pos_x, pos_y, pos_z;
     uint8_t facing_req, hit_target, follow;

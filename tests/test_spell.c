@@ -19,7 +19,8 @@ static const uint8_t spell_text[] =
     "SPELL \"Bolt\"\nBEGIN\nDAMAGETYPE DT_BURN\n"
     "VARIANT \"Fire Flash\", TP_BASIC, \"LI\", \"\", 10, 5, 15, 20, 1, 0, 0, 0\n"
     "CONTROLDATA\nBEGIN\nPATTERN \"circle\"\nRADIUS 4\nHITTARGET\nFOLLOW\n"
-    "IMAGERY \"magic\\fireflash.i3d\"\nDURATION 45\nPOS 10 -5 24\nONCASTER\nATTACH\nPLAY \"fire\"\nEND\n"
+    "IMAGERY \"magic\\fireflash.i3d\"\nDURATION 45\nPOS 10 -5 24\nONCASTER\nATTACH\nPLAY \"fire\"\n"
+    "WAIT 12\nRANGEDAMAGE 7 9\nATTACHMULTIPLE \"lhand\" \"rhand\"\nEND\n"
     "VARIANT \"Surge\", TP_BASIC, \"LIJ\", \"\", 25, 8, 40, 50, 4, 0, 0, 0\n"
     "END\n"
     "SPELL \"Venom\"\nBEGIN\nDAMAGETYPE DT_POISON\nPOISONCHANCE 100\n"
@@ -85,6 +86,11 @@ static void synthetic(void)
     CHECK(strcmp(fire_flash->imagery, "magic\\fireflash.i3d") == 0);
     CHECK(fire_flash->duration_ticks == 45u && fire_flash->pos_x == 10 && fire_flash->pos_y == -5 && fire_flash->pos_z == 24);
     CHECK(fire_flash->on_caster == 1u && fire_flash->attach == 1u && strcmp(fire_flash->play_sfx, "fire") == 0);
+    CHECK(fire_flash->wait_delay == 12 && fire_flash->range_dmg_radius == 7 && fire_flash->range_dmg_ticks == 9);
+    CHECK(fire_flash->attach_multiple == 1u && strcmp(fire_flash->attach_bone_a, "lhand") == 0 && strcmp(fire_flash->attach_bone_b, "rhand") == 0);
+    CHECK(cat.variants[1].wait_delay == 0 && cat.variants[1].range_dmg_radius == 0 && cat.variants[1].range_dmg_ticks == 0 && !cat.variants[1].attach_bone_a[0] && !cat.variants[1].attach_bone_b[0]);
+    copy.variants[0].wait_delay++;
+    CHECK(rvn_spell_catalog_hash(&cat) != rvn_spell_catalog_hash(&copy));
     {
         char vfx_path[256];
         enum rvn_spell_vfx_mode mode = RVN_SPELL_VFX_NORMAL;
@@ -92,6 +98,8 @@ static void synthetic(void)
         CHECK(strstr(vfx_path, "fireflash.i3d") != NULL && mode == RVN_SPELL_VFX_CASTER);
         CHECK(rvn_spell_resolve_vfx(NULL, NULL, "electric bolt", vfx_path, sizeof vfx_path, &mode) == 0 && mode == RVN_SPELL_VFX_BEAM && strcmp(vfx_path, "Imagery/Magic/newlightstrip.i3d") == 0);
         CHECK(rvn_spell_resolve_vfx(NULL, NULL, "napalm", vfx_path, sizeof vfx_path, &mode) == 0 && mode == RVN_SPELL_VFX_PROJECTILE && strcmp(vfx_path, "Imagery/Magic/fireball.i3d") == 0);
+        CHECK(rvn_spell_resolve_vfx(NULL, NULL, "tornado", vfx_path, sizeof vfx_path, &mode) == 0 && strcmp(vfx_path, "Imagery/Magic/tornado.i3d") == 0);
+        CHECK(rvn_spell_resolve_vfx(NULL, NULL, "funnel", vfx_path, sizeof vfx_path, &mode) == 0 && strcmp(vfx_path, "Imagery/Magic/funnel.i3d") == 0);
         CHECK(rvn_spell_resolve_vfx(NULL, NULL, "burn", vfx_path, sizeof vfx_path, &mode) == 0 && mode == RVN_SPELL_VFX_CASTER && strcmp(vfx_path, "Imagery/Magic/burnbabyburn.i3d") == 0);
         CHECK(rvn_spell_resolve_vfx(NULL, NULL, "gvortex", vfx_path, sizeof vfx_path, &mode) == 0 && mode == RVN_SPELL_VFX_NORMAL && strcmp(vfx_path, "Imagery/Magic/gvortex.I3D") == 0);
         CHECK(rvn_spell_resolve_vfx(NULL, NULL, "irisflare", vfx_path, sizeof vfx_path, &mode) == 0 && mode == RVN_SPELL_VFX_NORMAL && strcmp(vfx_path, "Imagery/Misc/irisflare.i3d") == 0);
@@ -189,6 +197,59 @@ static void synthetic(void)
     rvn_spell_catalog_free(&cat);
 }
 
+static void beneficial_spells(void)
+{
+    struct rvn_spell_def spell = {.name = "Other", .damage_type = RVN_DT_BURN};
+    struct rvn_spell_variant variant = {.spell_idx = 0, .min_dmg = 20, .max_dmg = 20};
+    const struct rvn_spell_catalog cat = {.spells = &spell, .spell_count = 1,
+                                          .variants = &variant, .variant_count = 1};
+    struct rvn_combatant caster = {.hp = 40, .max_hp = 100, .mana = 10, .max_mana = 100};
+    struct rvn_combatant target = {.name = "Resistant", .hp = 90, .max_hp = 100};
+    struct rvn_char_sheet target_sheet = {.poison_ticks = 30};
+    struct rvn_char_def resistant = {.name = "Resistant", .damage_mods = {[RVN_DT_BURN] = 100}};
+    const struct rvn_char_catalog chars = {.chars = &resistant, .char_count = 1};
+    int32_t damage = -1;
+
+    strcpy(variant.name, "Heal");
+    CHECK(rvn_spell_cast(&caster, NULL, &target, &target_sheet, &cat, 0, &chars, NULL, &damage) == 0);
+    CHECK(target.hp == 100 && damage == 20);
+    target.hp = 0;
+    target.state = RVN_COMBAT_DEAD;
+    variant.mana_cost = 3;
+    int32_t mana_before_heal = caster.mana;
+    CHECK(rvn_spell_cast(&caster, NULL, &target, NULL, &cat, 0, NULL, NULL, NULL) == -1);
+    CHECK(target.hp == 0 && target.state == RVN_COMBAT_DEAD && caster.mana == mana_before_heal);
+    target.state = RVN_COMBAT_IDLE;
+    variant.mana_cost = 0;
+    strcpy(variant.name, "CureP");
+    target.hp = 50;
+    CHECK(rvn_spell_cast(&caster, NULL, &target, &target_sheet, &cat, 0, &chars, NULL, &damage) == 0);
+    CHECK(target.hp >= 50 && target_sheet.poison_ticks == 0 && damage == 0);
+    strcpy(variant.name, "Blood Drain");
+    CHECK(rvn_spell_cast(&caster, NULL, &target, NULL, &cat, 0, NULL, NULL, &damage) == 0);
+    CHECK(damage == 20 && target.hp == 50 && caster.hp == 50);
+    strcpy(variant.name, "Mana Drain");
+    CHECK(rvn_spell_cast(&caster, NULL, &target, NULL, &cat, 0, NULL, NULL, &damage) == 0);
+    CHECK(damage == 20 && target.hp == 30 && caster.mana == 20);
+    variant.min_dmg = variant.max_dmg = 50;
+    target.hp = 10;
+    strcpy(variant.name, "Blood Drain");
+    CHECK(rvn_spell_cast(&caster, NULL, &target, NULL, &cat, 0, NULL, NULL, &damage) == 0);
+    CHECK(target.hp == 0 && caster.hp == 55);
+    target.hp = 10;
+    target.state = RVN_COMBAT_IDLE;
+    strcpy(variant.name, "Mana Drain");
+    CHECK(rvn_spell_cast(&caster, NULL, &target, NULL, &cat, 0, NULL, NULL, &damage) == 0);
+    CHECK(target.hp == 0 && caster.mana == 25);
+    variant.min_dmg = variant.max_dmg = 20;
+    strcpy(variant.name, "Revive");
+    target.hp = 0;
+    target.state = RVN_COMBAT_DEAD;
+    strcpy(target.anim_state, "death");
+    CHECK(rvn_spell_cast(&caster, NULL, &target, NULL, &cat, 0, NULL, NULL, &damage) == 0);
+    CHECK(target.hp == 20 && target.state == RVN_COMBAT_IDLE && strcmp(target.anim_state, "stand") == 0);
+}
+
 static void owner_gate(const char *root)
 {
     struct rvn_vfs vfs;
@@ -256,6 +317,7 @@ static void owner_gate(const char *root)
 int main(int argc, char **argv)
 {
     synthetic();
+    beneficial_spells();
     const char *owner = getenv("RVN_OWNER_DIR");
     if ((!owner || !*owner) && argc > 1)
         owner = argv[1];

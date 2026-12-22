@@ -28,6 +28,7 @@
 #include "vfs/vfs.h"
 
 #define RVN_APP_MAX_NPCS 64u
+#define RVN_APP_MAX_PENDING_SPELLS 8u
 
 enum rvn_app_seat_archetype {
     RVN_APP_HERO_LOCKE = 0,
@@ -44,6 +45,22 @@ enum rvn_app_save_op {
 
 struct rvn_hud_art;
 struct rvn_vfx_system;
+
+struct rvn_app_pending_spell {
+    uint8_t active;
+    uint8_t seat;
+    uint32_t variant_idx;
+    int32_t tx, ty, radius, max_hits;
+    int32_t target_idx;
+    uint8_t has_target_identity;
+    uint32_t target_world_entity;
+    int32_t target_char_idx;
+    char target_name[48];
+    uint32_t delay_ticks;
+    uint32_t interval_ticks;
+    uint32_t remaining_pulses;
+    int64_t bonus_damage;
+};
 
 struct rvn_app_vfx_anchor {
     uint8_t active;
@@ -154,6 +171,7 @@ struct rvn_app_runtime {
     uint32_t combat_scratch_cap;
     uint64_t last_combat_step_tick;
     uint64_t total_procs;
+    struct rvn_app_pending_spell pending_spells[RVN_APP_MAX_PENDING_SPELLS];
     uint64_t runtime_digest;
 };
 

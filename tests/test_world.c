@@ -159,8 +159,8 @@ static void check_repeat_load(const char *dir, struct rvn_world *w)
 
 static void test_light_defs(void)
 {
-  struct rvn_map_record records[3];
-  uint8_t blob[256];
+  struct rvn_map_record records[4];
+  uint8_t blob[320];
   struct rvn_map_sector map;
   rvn_map_init(&map);
   map.version = 15;
@@ -168,8 +168,9 @@ static void test_light_defs(void)
   map.records = records;
   map.blob = blob;
 
-  for (unsigned i = 0; i < 3; ++i) {
-    add_entity(&map, 0x00090000u, "lamp", 4, i == 1 ? 0u : 0x100u,
+  for (unsigned i = 0; i < 4; ++i) {
+    add_entity(&map, i == 3 ? 0x000f0000u : 0x00090000u,
+               "lamp", 4, i == 1 ? 0u : 0x100u,
                100, 200, 0);
     const uint32_t tail_len = i == 2 ? 41u : 42u;
     uint8_t *tail = blob + map.blob_len;
@@ -200,7 +201,7 @@ static void test_light_defs(void)
   struct rvn_world w;
   rvn_world_init(&w);
   CHECK(rvn_world_load_dir(dir, 0, &w) == RVN_WORLD_OK);
-  CHECK(w.entity_count == 3);
+  CHECK(w.entity_count == 4);
   const struct rvn_world_entity *ent = &w.entities[0];
   CHECK(ent->has_light == 1);
   CHECK(ent->light_flags == 0xa5u);
@@ -208,6 +209,7 @@ static void test_light_defs(void)
   CHECK(ent->light_intensity == 189u && ent->light_mult == 0x1234u);
   CHECK(w.entities[1].has_light == 0); /* Full tail, no light flag. */
   CHECK(w.entities[2].has_light == 0); /* Light flag, truncated tail. */
+  CHECK(w.entities[3].has_light == 0); /* Monster generator, not a light. */
   check_repeat_load(dir, &w);
   rvn_world_free(&w);
 }

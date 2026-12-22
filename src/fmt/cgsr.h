@@ -70,6 +70,7 @@ struct rvn_cgsr_state {
     uint16_t inv_bm_start, inv_bm_count;
     uint16_t anim_bm_start, anim_bm_count;
     uint16_t world_bm_index; /* UINT16_MAX for animation-only or unresolved states. */
+    uint8_t loop_closed;
 };
 
 struct rvn_cgsr_bitmap {
@@ -205,6 +206,7 @@ enum rvn_cgsr_err rvn_cgsr_i2d_resolve_z(const struct rvn_cgsr *c, uint32_t stat
     int32_t *out_regx, int32_t *out_regy, int32_t *out_regz);
 enum rvn_cgsr_err rvn_cgsr_i3d_inspect(const struct rvn_cgsr *c, struct rvn_cgsr_i3d_info *out);
 uint32_t rvn_cgsr_i3d_state_frame_count(const struct rvn_cgsr *c, uint32_t state_index);
+int rvn_cgsr_i3d_state_closes_loop(const struct rvn_cgsr *c, uint32_t state_index);
 /* Texture banks must initially be zeroed; successful decode replaces ownership. */
 void rvn_cgsr_i3d_tex_bank_free(struct rvn_cgsr_i3d_tex_bank *tb);
 enum rvn_cgsr_err rvn_cgsr_i3d_tex_bank_decode(const struct rvn_cgsr *c,

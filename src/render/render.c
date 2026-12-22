@@ -804,7 +804,7 @@ static void draw_sprite_3d(struct rvn_frame *fb,
       } else if (sp->actor_depth) {
         if (sp->actor_depth[p] >= 1e20f)
           continue;
-        z_sc = za + sp->actor_depth[p];
+        z_sc = za + sp->actor_depth[p] - (pass == WORLD_3D_OPAQUE ? 4.5f : 0.0f);
       }
       if (!(sp->flags & RVN_SPRITE_FLAG_NO_ZTEST) && !(z_sc <= zbuf_px[idx]))
         continue;
@@ -856,6 +856,37 @@ static float world_z_gradient(const float *zbuf_px, size_t idx, size_t step,
   return fallback;
 }
 
+static float world_z_gradient_smooth(const float *zbuf_px, uint32_t w, uint32_t h,
+                                     uint32_t px, uint32_t py,
+                                     struct world_clip clip, int horizontal,
+                                     float scale, float fallback)
+{
+  const size_t idx = (size_t)py * w + px;
+  const float z = zbuf_px[idx];
+  float num = 0.0f, den = 0.0f;
+  (void)h;
+  for (uint32_t k = 1; k <= 3; k++) {
+    const size_t step = horizontal ? (size_t)k : (size_t)k * w;
+    const float thresh = 10.0f * (float)k;
+    const uint32_t pos = horizontal ? px : py;
+    const uint32_t lo = horizontal ? clip.x0 : clip.y0;
+    const uint32_t hi = horizontal ? clip.x1 : clip.y1;
+    const int prev = pos - lo >= k && fabsf(zbuf_px[idx - step] - z) <= thresh;
+    const int next = hi - pos > k && fabsf(zbuf_px[idx + step] - z) <= thresh;
+    if (prev && next) {
+      num += (zbuf_px[idx + step] - zbuf_px[idx - step]) * (float)k;
+      den += 2.0f * (float)(k * k);
+    } else if (next) {
+      num += (zbuf_px[idx + step] - z) * (float)k;
+      den += (float)(k * k);
+    } else if (prev) {
+      num += (z - zbuf_px[idx - step]) * (float)k;
+      den += (float)(k * k);
+    }
+  }
+  return den > 0.0f ? num / (den * scale) : fallback;
+}
+
 struct active_light {
   float x, y, z, radius_f, inv_r, radius_sq, rgb[3], int_scale;
 };
@@ -879,15 +910,18 @@ static void eval_pixel_lighting_gain(uint32_t px, uint32_t py,
   const float wy = (float)v->cam_y + 0.5f * (u - dx_s);
   const float wz = (float)v->cam_z + 0.5f * u - dy_s;
   const int8_t *normal = norm_px + idx * 3u;
+  const int tiled = v->gain_cap_x100 > 0;
   float nx, ny, nz;
   if (normal[0] || normal[1] || normal[2]) {
     nx = (float)normal[0];
     ny = (float)normal[1];
     nz = (float)normal[2];
   } else {
-    const float gx = world_z_gradient(zbuf_px, idx, 1u,
+    const float gx = tiled ? world_z_gradient_smooth(zbuf_px, w, h, px, py,
+        clip, 1, scale, 0.0f) : world_z_gradient(zbuf_px, idx, 1u,
         px > clip.x0, px + 1u < clip.x1, scale, 0.0f);
-    const float gy = world_z_gradient(zbuf_px, idx, w,
+    const float gy = tiled ? world_z_gradient_smooth(zbuf_px, w, h, px, py,
+        clip, 0, scale, -1.7320508f) : world_z_gradient(zbuf_px, idx, w,
         py > clip.y0, py + 1u < clip.y1, scale, -1.7320508f);
     const float tx[3] = {
       0.5f * (1.0f - 0.8660254f * gx),
@@ -915,7 +949,6 @@ static void eval_pixel_lighting_gain(uint32_t px, uint32_t py,
   const float dfloor = v->diffuse_floor_pct > 0 ? v->diffuse_floor_pct / 100.0f : 0.22f;
   const float drange = 1.0f - dfloor;
   const float sun_scale = v->sun_gain_x100 > 0 ? (float)v->sun_gain_x100 / 100.0f : 1.0f;
-  const int tiled = v->gain_cap_x100 > 0;
   float acc[3];
   if (is_actor3d) {
     const float ar = v->ambient_r / 255.0f;
@@ -956,8 +989,8 @@ static void eval_pixel_lighting_gain(uint32_t px, uint32_t py,
       continue;
     const float dist = sqrtf(d2);
     const float t = 1.0f - dist * light->inv_r;
-    const float atten = (tiled || is_actor3d) ?
-        t * (0.35f + 0.65f * t) : t * t * (0.20f + 0.80f * t);
+    const float atten = is_actor3d ? t * (0.35f + 0.65f * t) :
+        tiled ? t * t * (1.75f - 0.75f * t) : t * t * (0.20f + 0.80f * t);
     const float dot = dist > 0.0f ? (nx * lx + ny * ly + nz * lz) / dist : 0.0f;
     if (is_actor3d) {
       const float diff = 0.20f + 0.80f * fmaxf(0.0f, dot);
@@ -967,7 +1000,7 @@ static void eval_pixel_lighting_gain(uint32_t px, uint32_t py,
         acc[c] += (0.45f * light->rgb[c] + 0.55f * llum) * gain;
     } else {
       const float diff = dfloor + drange * fmaxf(0.0f, dot);
-      const float gain = light->int_scale * atten * diff * (tiled ? 2.10f : 1.72f);
+      const float gain = light->int_scale * atten * diff * (tiled ? 1.95f : 1.72f);
       for (unsigned c = 0; c < 3; c++)
         acc[c] += light->rgb[c] * gain;
     }
@@ -979,8 +1012,8 @@ static void eval_pixel_lighting_gain(uint32_t px, uint32_t py,
       if (gain > 0.88f)
         gain = fminf(1.12f, 0.88f + (gain - 0.88f) * 0.42f);
     } else if (tiled) {
-      if (gain > 1.60f)
-        gain = fminf(gcap, 1.60f + (gain - 1.60f) * 0.65f);
+      if (gain > 1.40f)
+        gain = fminf(gcap, 1.40f + (gain - 1.40f) * 0.55f);
     } else if (gain > 1.0f) {
       gain = fminf(1.28f, 1.0f + (gain - 1.0f) * 0.28f);
     }
@@ -1056,44 +1089,20 @@ static void apply_world_lighting_3d(struct rvn_frame *fb,
               bounds[i].by1 >= (int64_t)ty && bounds[i].by0 < (int64_t)ty1)
             tlights[tcount++] = (uint8_t)i;
         }
-        for (uint32_t py = ty; py < ty1; py += 2u) {
-          for (uint32_t px = tx; px < tx1; px += 2u) {
-            uint32_t ref_g256[3] = {0};
-            float ref_z = 0.0f;
-            int8_t ref_n[3] = {0};
-            uint8_t ref_lit = 0;
-            int have_ref = 0;
-            for (uint32_t dy = 0; dy < 2u && py + dy < ty1; dy++) {
-              for (uint32_t dx = 0; dx < 2u && px + dx < tx1; dx++) {
-                const size_t idx = (size_t)(py + dy) * w + px + dx;
-                const uint8_t lm = lit_mask[idx];
-                if ((lm != 1u && lm != 2u) || !(zbuf_px[idx] < 1e20f))
-                  continue;
-                const int8_t *normal = norm_px + idx * 3u;
-                uint32_t g256[3];
-                const uint32_t *gain = ref_g256;
-                if (!have_ref) {
-                  eval_pixel_lighting_256(px + dx, py + dy, w, h, scale, bias,
-                      v, zbuf_px, norm_px, clip, sun, lights, tlights, tcount,
-                      lm == 2u, ref_g256);
-                  ref_z = zbuf_px[idx];
-                  memcpy(ref_n, normal, sizeof ref_n);
-                  ref_lit = lm;
-                  have_ref = 1;
-                } else if (!(lm == ref_lit && fabsf(zbuf_px[idx] - ref_z) <= 12.0f &&
-                             normal[0] == ref_n[0] && normal[1] == ref_n[1] &&
-                             normal[2] == ref_n[2])) {
-                  eval_pixel_lighting_256(px + dx, py + dy, w, h, scale, bias,
-                      v, zbuf_px, norm_px, clip, sun, lights, tlights, tcount,
-                      lm == 2u, g256);
-                  gain = g256;
-                }
-                uint8_t *dst = fb->px + idx * 4u;
-                for (unsigned c = 0; c < 3; c++) {
-                  const uint32_t value = (dst[c] * gain[c] + 128u) >> 8;
-                  dst[c] = (uint8_t)(value > 255u ? 255u : value);
-                }
-              }
+        for (uint32_t py = ty; py < ty1; py++) {
+          for (uint32_t px = tx; px < tx1; px++) {
+            const size_t idx = (size_t)py * w + px;
+            const uint8_t lm = lit_mask[idx];
+            if ((lm != 1u && lm != 2u) || !(zbuf_px[idx] < 1e20f))
+              continue;
+            uint32_t gain[3];
+            eval_pixel_lighting_256(px, py, w, h, scale, bias,
+                v, zbuf_px, norm_px, clip, sun, lights, tlights, tcount,
+                lm == 2u, gain);
+            uint8_t *dst = fb->px + idx * 4u;
+            for (unsigned c = 0; c < 3; c++) {
+              const uint32_t value = (dst[c] * gain[c] + 128u) >> 8;
+              dst[c] = (uint8_t)(value > 255u ? 255u : value);
             }
           }
         }

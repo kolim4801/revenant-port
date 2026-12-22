@@ -6,6 +6,7 @@
  * Game code and data arrive with later slices; the L0-1 component banner
  * lives on in tests/test_components.c. */
 #include <inttypes.h>
+#include <limits.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -1362,6 +1363,7 @@ static void on_tick(uint64_t tick_index, void *ud)
       int32_t step = (int32_t)floorf(g_render.move_accum);
       if (step < 0) step = 0;
       g_render.move_accum -= (float)step;
+      g_render.hero_move_hold[0] = 4u;
       if (step > 0)
         rvn_nav_step(nav, g_render.walkmap, move_x, move_y, step);
     } else {
@@ -1547,7 +1549,7 @@ static void on_tick(uint64_t tick_index, void *ud)
         refresh_spawn_marker();
     }
     if (nav->moving)
-      g_render.hero_move_hold[0] = 3u;
+      g_render.hero_move_hold[0] = 4u;
     else if (g_render.hero_move_hold[0] > 0)
       g_render.hero_move_hold[0]--;
     if (g_render.actor3d) {
@@ -1565,7 +1567,7 @@ static void on_tick(uint64_t tick_index, void *ud)
           dt_frames = 2.25f * g_render.tick_dt_frames;
         } else if (walking &&
                    (g_render.combatant_count == 0 || rvn_combat_can_move(player))) {
-          dt_frames = 0.78f * g_render.tick_dt_frames;
+          dt_frames = (0.55f + 0.35f * g_render.move_ramp) * g_render.tick_dt_frames;
         }
         rvn_actor3d_slot_step_yaw(g_render.actor3d, &g_render.hero_slots[0],
             g_render.hero_bases[0], st, g_render.hero_target_yaw[0], dt_frames);
@@ -2237,30 +2239,23 @@ static void attach_game_lighting(struct rvn_world_view *view)
                          (level >= 51 && level <= 58)) ? 1u : 0u;
   const int outdoor = level == 0 || level == 5;
   view->gain_cap_x100 = 300u;
-  view->diffuse_floor_pct = 12u;
+  view->diffuse_floor_pct = 48u;
   view->sun_gain_x100 = 152u;
-  view->display_gamma_x100 = 160u;
+  view->display_gamma_x100 = 118u;
   view->ambient_enable = 1;
-  view->ambient_r = 34;
-  view->ambient_g = 34;
-  view->ambient_b = 48;
+  view->ambient_r = 48;
+  view->ambient_g = 48;
+  view->ambient_b = 62;
   if (area) {
     /* Convert the VM ambient level to linear RGB gain. */
-    const float strength = fminf(255.0f, (float)area->amb_light * 4.25f);
+    const float strength = fminf(220.0f, fmaxf(56.0f, 44.0f + (float)area->amb_light * 5.0f));
     view->ambient_r = (uint8_t)(strength * area->amb_r / 255.0f);
     view->ambient_g = (uint8_t)(strength * area->amb_g / 255.0f);
     view->ambient_b = (uint8_t)(strength * area->amb_b / 255.0f);
-  }
-  if (outdoor) {
-    if (area && area->amb_g > area->amb_r && area->amb_g > area->amb_b) {
-      view->ambient_r = 34;
-      view->ambient_g = 68;
-      view->ambient_b = 18;
-    } else {
-      view->ambient_r = 52;
-      view->ambient_g = 62;
-      view->ambient_b = 68;
-    }
+  } else if (outdoor) {
+    view->ambient_r = 52;
+    view->ambient_g = 62;
+    view->ambient_b = 68;
   } else if (level >= 51 && level <= 58) {
     view->ambient_r = 84;
     view->ambient_g = 18;
@@ -2273,14 +2268,10 @@ static void attach_game_lighting(struct rvn_world_view *view)
     view->ambient_r = 32;
     view->ambient_g = 32;
     view->ambient_b = 36;
-  } else if (level == 2 || level == 3 || level == 6 ||
-             (area && area->amb_light <= 5 && area->amb_r == 155 &&
-              area->amb_g == 155 && area->amb_b == 210)) {
+  } else if (level == 2 || level == 3 || level == 6) {
     view->ambient_r = 34;
     view->ambient_g = 28;
     view->ambient_b = 92;
-    if (level == 2)
-      view->gain_cap_x100 = 255u;
   } else if (level == 36) {
     view->ambient_r = 24;
     view->ambient_g = 18;
@@ -2302,7 +2293,7 @@ static void attach_game_lighting(struct rvn_world_view *view)
   view->light_count = 0;
   view->lights = g_render.nearest_lights;
 
-  const uint32_t limit = RVN_SCENE_MAX_WORLD_LIGHTS < 24u ? RVN_SCENE_MAX_WORLD_LIGHTS : 24u;
+  const uint32_t limit = RVN_SCENE_MAX_WORLD_LIGHTS;
   uint64_t nearest_distances[RVN_SCENE_MAX_WORLD_LIGHTS];
   const uint8_t shift =
       (view->zoom_shift >= 0 && view->zoom_shift <= 8) ? (uint8_t)view->zoom_shift : 0u;
@@ -3325,19 +3316,11 @@ static int prepare_world_markers(void)
       light.intensity = entity->light_intensity;
       light.mult = entity->light_mult;
       light.flags = entity->light_flags;
-    }
-    if (entity->has_light ||
-        (t && is_world_light_entity(t->class_name, t->imagery, &light.r, &light.g,
-                                     &light.b, &light.intensity, &light.radius))) {
-      const uint32_t radius = 95u + (uint32_t)light.mult * 15u;
-      light.radius = radius < 165u ? 165u : radius > 480u ? 480u : radius;
-      if (entity->has_light && light.r == 255 && light.g == 100 && light.b == 0) {
+      const uint32_t radius = 110u + (uint32_t)light.mult * 16u;
+      light.radius = radius < 150u ? 150u : radius > 640u ? 640u : radius;
+      if (light.r == 255 && light.g == 100 && light.b == 0) {
         light.g = 114;
         light.b = 20;
-      } else if (world->level == 2 && entity->has_light &&
-                 light.r <= 120 && light.b >= 180) {
-        light.intensity = 240;
-        light.radius = 340;
       }
       g_render.world_lights[g_render.world_light_count++] = light;
     }
@@ -3381,6 +3364,37 @@ static int prepare_world_markers(void)
     g_render.markers[marker_count++] = (struct rvn_world_marker){
       .x = entity->x, .y = entity->y, .z = entity->z, .class_id = entity->class_id
     };
+  }
+  const uint32_t real_light_count = g_render.world_light_count;
+  for (uint32_t i = 0; i < world->entity_count; i++) {
+    const struct rvn_world_entity *entity = &world->entities[i];
+    if ((entity->flags & 0x00400000u) != 0u || entity->has_light)
+      continue;
+    const struct rvn_catalog_type *t = g_render.catalog ?
+        rvn_catalog_find_type(g_render.catalog, entity->type_id) : NULL;
+    struct rvn_world_light light = {
+      .x = entity->x, .y = entity->y, .z = entity->z, .mult = 10, .flags = 0
+    };
+    if (!t || !is_world_light_entity(t->class_name, t->imagery, &light.r, &light.g,
+                                      &light.b, &light.intensity, &light.radius))
+      continue;
+    int nearby = 0;
+    for (uint32_t j = 0; j < real_light_count; j++) {
+      const struct rvn_world_light *real = &g_render.world_lights[j];
+      const int64_t dx = (int64_t)real->x - light.x;
+      const int64_t dy = (int64_t)real->y - light.y;
+      const int64_t dz = (int64_t)real->z - light.z;
+      if (dx >= -96 && dx <= 96 && dy >= -96 && dy <= 96 &&
+          dz >= -140 && dz <= 140) {
+        nearby = 1;
+        break;
+      }
+    }
+    if (!nearby && g_render.world_light_count < world->entity_count) {
+      light.z = light.z > INT32_MAX - 64 ? INT32_MAX : light.z + 64;
+      light.radius = light.radius < 150u ? 150u : light.radius > 640u ? 640u : light.radius;
+      g_render.world_lights[g_render.world_light_count++] = light;
+    }
   }
   if (prepare_flame_frames() != 0)
     goto fail;

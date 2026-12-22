@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.2.1 (2026-12-22)
+
+- Improved leg and character animation fluidity: fixed the missing-`T` keyframe
+  cursor in `i3d_local_trs()`, replaced Euler lerp with ZYX quaternion shortest-arc
+  SLERP to prevent 180° hip spins, cached O(1) closed-loop frame wrapping (`walkf`),
+  preserved locomotion stride phase, added a `-4.5f` opaque actor foot depth bias,
+  and smoothed movement hold and ramp.
+- Improved world lightmaps and lighting parity: gated light records to `0x09` to
+  eliminate bogus `MonsterGen` lights, replaced single-pixel `zbuf` normals with
+  discontinuity-aware multi-tap gradients, removed 2x2 subsampling for per-pixel
+  lighting, calibrated `area.def` ambient, gamma, and attenuation, raised the light
+  cap to 64, and used two-pass light collection with overflow-safe `light.z + 64`
+  clamping.
+- Improved spell and VFX parity: added state-local multi-state script frame offsets,
+  expanded particle, emitter, and script limits, quoted `#particle` lookup, sphere
+  emitters, rotation, trails, `relvel`, and `vapor` fallback; added bilinear
+  additive and alpha filtering clamped to `uv_rect` with premultiplied black-key
+  alpha, 18-tick projectile explode bursts, beam tiling, and centered procedural
+  spell models. Fixed Heal, Cure, Revive, and Drain semantics, including capped
+  drain recovery, dead-target rejection before spending mana, and revive animation
+  reset. Added canonical AoE resistance, pre-reserved `WAIT`/`RANGEDAMAGE` delayed
+  pulse scheduling with stable target identity tracking, and `ATTACHMULTIPLE` and
+  `Meteor Storm` support.
+
 ## v0.2.0 (2026-12-22)
 
 - Reproduced 1:1 1999 retail VFX for the Keep summoning chamber (`gvortex`),

@@ -43,6 +43,8 @@ if [ "$verify" -eq 1 ]; then
 fi
 git -C "$stage" init -q -b main
 git -C "$stage" add -A
-git -C "$stage" -c core.hooksPath=/dev/null commit -q -m 'Release revenantport v0.2.0 (clean-room C11 source)'
+ver=$(sed -n 's/^#define RVN_VERSION_STR "\(.*\)"/\1/p' "$stage/src/core/version.h")
+[ -n "$ver" ] || { echo 'Missing RVN_VERSION_STR in src/core/version.h' >&2; exit 1; }
+git -C "$stage" -c core.hooksPath=/dev/null commit -q -m "Release revenantport v$ver (clean-room C11 source)"
 if [ -d "$out" ]; then rmdir -- "$out"; fi
 mv -- "$stage" "$out"

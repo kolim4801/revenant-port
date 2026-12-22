@@ -3,6 +3,7 @@
 #include "render/render.h"
 #include "core/core.h"
 #include "vfs/vfs.h"
+#include "sim/spell.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -179,6 +180,16 @@ static int owner_vfx(const char *root)
   CHECK(saw_flight_sprite == 1);
   CHECK(rvn_vfx_active_count(sys) == 0u);
 
+  /* The projectile reaches its target after six ticks; the burst must persist. */
+  CHECK(rvn_vfx_spawn(sys, &fb) == 0);
+  for (unsigned t = 0; t < 16u; ++t) {
+    rvn_vfx_step(sys, 1.0f);
+    CHECK(rvn_vfx_active_count(sys) == 1u);
+  }
+  for (unsigned t = 16u; t < 240u && rvn_vfx_active_count(sys) > 0u; ++t)
+    rvn_vfx_step(sys, 1.0f);
+  CHECK(rvn_vfx_active_count(sys) == 0u);
+
   /* 5. Beam lifecycle: Lightning newlightstrip emits sprites and respects max_lights cap. */
   struct rvn_vfx_spawn_params beam = {
     .model_path = "Imagery/Magic/newlightstrip.i3d",
@@ -218,6 +229,66 @@ static int owner_vfx(const char *root)
   for (unsigned t = 0; t < 700u && rvn_vfx_active_count(sys) > 0u; ++t)
     rvn_vfx_step(sys, 1.0f);
   CHECK(rvn_vfx_active_count(sys) == 0u);
+
+  static const char *const models[] = {
+    "fireball.i3d", "icebolt.i3d", "newlightstrip.i3d", "funnel.i3d",
+    "firewind.i3d", "firecone.i3d", "manadrain.i3d", "paralize.i3d",
+    "rocks.i3d", "tornado.i3d", "shriek.i3d", "yenergy.I3D", "heal.i3d",
+    "cataclysm.i3d", "fireflash.i3d", "poisoncloud.I3D", "maelstrom.I3D",
+    "teleportation.I3D", "jattack.I3D", "comet.I3D", "yabsorb.I3D",
+    "yenergylose.I3D", "vapor.i3d"
+  };
+  for (size_t i = 0; i < sizeof models / sizeof models[0]; ++i) {
+    struct rvn_vfx_spawn_params sweep = {
+      .kind = RVN_VFX_NORMAL, .x = 1207, .y = 547, .z = 17,
+      .frame_rate = 1.0f, .scale_mul = 1.0f
+    };
+    snprintf(sweep.model_path, sizeof sweep.model_path, "Imagery/Magic/%s", models[i]);
+    rvn_vfx_clear(sys);
+    CHECK(rvn_vfx_spawn(sys, &sweep) == 0);
+    int visible = 0;
+    for (unsigned t = 0; t < 30u; ++t) {
+      rvn_vfx_step(sys, 1.0f);
+      scount = 0u;
+      rvn_vfx_emit_sprites(sys, &view, 640u, 480u, sprites, &scount, 32u, NULL, NULL, 0u);
+      for (uint32_t j = 0; j < scount; ++j)
+        if (sprites[j].w > 0u && sprites[j].h > 0u) visible = 1;
+    }
+    CHECK(visible);
+  }
+
+  struct rvn_vfs resources;
+  rvn_vfs_init(&resources);
+  if (rvn_vfs_mount_zip_under(&resources, root, "resources.rvr") == RVN_VFS_OK) {
+    struct rvn_spell_catalog catalog = {0};
+    CHECK(rvn_spell_catalog_load_vfs(&resources, "spell.def", &catalog) == 0);
+    for (uint32_t i = 0; i < catalog.variant_count; ++i) {
+      const struct rvn_spell_variant *var = &catalog.variants[i];
+      CHECK(var->spell_idx >= 0 && (uint32_t)var->spell_idx < catalog.spell_count);
+      enum rvn_spell_vfx_mode mode;
+      struct rvn_vfx_spawn_params sweep = {
+        .x = 1207, .y = 547, .z = 17, .target_x = 1280, .target_y = 547,
+        .target_z = 17, .frame_rate = 1.0f, .scale_mul = 1.0f
+      };
+      CHECK(rvn_spell_resolve_vfx(&catalog.spells[var->spell_idx], var, NULL,
+                                  sweep.model_path, sizeof sweep.model_path, &mode) == 0);
+      sweep.kind = mode == RVN_SPELL_VFX_PROJECTILE ? RVN_VFX_PROJECTILE :
+                   mode == RVN_SPELL_VFX_BEAM ? RVN_VFX_BEAM : RVN_VFX_NORMAL;
+      rvn_vfx_clear(sys);
+      CHECK(rvn_vfx_spawn(sys, &sweep) == 0);
+      int visible = 0;
+      for (unsigned t = 0; t < 6u; ++t) {
+        rvn_vfx_step(sys, 1.0f);
+        scount = 0u;
+        rvn_vfx_emit_sprites(sys, &view, 640u, 480u, sprites, &scount, 32u, NULL, NULL, 0u);
+        for (uint32_t j = 0; j < scount; ++j)
+          if (sprites[j].w > 0u && sprites[j].h > 0u) visible = 1;
+      }
+      CHECK(visible);
+    }
+    rvn_spell_catalog_free(&catalog);
+  }
+  rvn_vfs_destroy(&resources);
 
   rvn_vfx_destroy(dup);
   rvn_vfx_destroy(sys);

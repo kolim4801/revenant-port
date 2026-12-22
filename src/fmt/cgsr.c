@@ -366,6 +366,8 @@ static enum rvn_cgsr_err resolve_bitmap_slices(struct rvn_cgsr *c)
   return RVN_CGSR_OK;
 }
 
+static int i3d_compute_state_closes_loop(const struct rvn_cgsr *c, uint32_t state_index);
+
 enum rvn_cgsr_err rvn_cgsr_parse(const uint8_t *buf, size_t len, struct rvn_cgsr *out)
 {
   if (!buf || !out) return RVN_CGSR_ERR_ARG;
@@ -422,6 +424,10 @@ enum rvn_cgsr_err rvn_cgsr_parse(const uint8_t *buf, size_t len, struct rvn_cgsr
   if (!c.raw) { err = RVN_CGSR_ERR_OOM; goto fail; }
   memcpy(c.raw, buf, len);
   c.raw_len = len;
+  if (c.kind == RVN_CGSR_KIND_MODEL3D && c.states && c.state_count) {
+    for (uint32_t s = 0; s < c.state_count; ++s)
+      c.states[s].loop_closed = (uint8_t)i3d_compute_state_closes_loop(&c, s);
+  }
   rvn_cgsr_free(out);
   *out = c;
   return RVN_CGSR_OK;
@@ -940,7 +946,8 @@ static void i3d_local_trs(const uint8_t *base, uint64_t keys,
       } else if (op >= 8u && op <= 40u && !(op & 3u)) {
         unsigned channel = (op - 8u) / 4u;
         unsigned bit = 1u << channel;
-        if (seen & bit) {
+        /* Channels arrive in order within a frame, but may be omitted. */
+        if (seen >= bit) {
           ++cur;
           seen = 0;
           if (cur > (int64_t)target) break;
@@ -950,13 +957,13 @@ static void i3d_local_trs(const uint8_t *base, uint64_t keys,
         values[channel % 3u] = (float)sv / 256.0f;
       }
     } else {
-      unsigned bits = 7u << ((type - 1u) * 3u);
-      if (seen & bits) {
+      unsigned lowbit = 1u << ((type - 1u) * 3u);
+      if (seen >= lowbit) {
         ++cur;
         seen = 0;
         if (cur > (int64_t)target) break;
       }
-      seen |= bits;
+      seen |= 7u * lowbit;
       for (unsigned k = 0; k < 3; ++k) {
         uint32_t v = (w >> (2u + k * 10u)) & 1023u;
         if (type == 1) t[k] = (float)i3d_signed(v, 10) / 4.0f;
@@ -1459,13 +1466,72 @@ done:
   return err;
 }
 
-static float i3d_angle_delta(float a, float b)
+struct i3d_quat { float x, y, z, w; };
+
+/* Rz * Ry * Rx, matching i3d_trs_to_matrix. */
+static struct i3d_quat i3d_euler_to_quat(const float r[3])
 {
-  const float pi = 3.14159265358979323846f;
-  float d = fmodf(b - a, 2.0f * pi);
-  if (d > pi) d -= 2.0f * pi;
-  if (d < -pi) d += 2.0f * pi;
-  return d;
+  float cx = cosf(r[0] * 0.5f), sx = sinf(r[0] * 0.5f);
+  float cy = cosf(r[1] * 0.5f), sy = sinf(r[1] * 0.5f);
+  float cz = cosf(r[2] * 0.5f), sz = sinf(r[2] * 0.5f);
+  return (struct i3d_quat){
+    sx*cy*cz - cx*sy*sz, cx*sy*cz + sx*cy*sz,
+    cx*cy*sz - sx*sy*cz, cx*cy*cz + sx*sy*sz
+  };
+}
+
+static float i3d_quat_dot(struct i3d_quat a, struct i3d_quat b)
+{
+  return a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+}
+
+static void i3d_quat_to_euler(struct i3d_quat q, float r[3])
+{
+  float xx = q.x*q.x, yy = q.y*q.y, zz = q.z*q.z, ww = q.w*q.w;
+  float m00 = (ww - yy) + (xx - zz), m10 = 2.0f*(q.w*q.z + q.x*q.y);
+  float m20 = 2.0f*(q.x*q.z - q.w*q.y);
+  float cy = sqrtf(m00*m00 + m10*m10);
+  r[1] = atan2f(-m20, cy);
+  if (cy > 1e-5f) {
+    r[0] = atan2f(2.0f*(q.w*q.x + q.y*q.z), (ww - yy) + (zz - xx));
+    r[2] = atan2f(m10, m00);
+  } else {
+    /* At either pitch pole, absorb yaw into roll. */
+    r[0] = atan2f(2.0f*(q.w*q.x - q.y*q.z), (ww - zz) + (yy - xx));
+    r[2] = 0.0f;
+  }
+}
+
+static void i3d_blend_rotation(const float a[3], const float b[3],
+                              float alpha, float out[3])
+{
+  if (alpha == 0.0f || alpha == 1.0f ||
+      (a[0] == b[0] && a[1] == b[1] && a[2] == b[2])) {
+    const float *r = alpha == 1.0f ? b : a;
+    for (unsigned k = 0; k < 3; ++k) out[k] = r[k];
+    return;
+  }
+  struct i3d_quat q0 = i3d_euler_to_quat(a), q1 = i3d_euler_to_quat(b);
+  float dot = i3d_quat_dot(q0, q1);
+  if (dot < 0.0f) {
+    q1 = (struct i3d_quat){-q1.x, -q1.y, -q1.z, -q1.w};
+    dot = -dot;
+  }
+  float wa = 1.0f - alpha, wb = alpha;
+  if (dot <= 0.9995f) {
+    float angle = acosf(dot), inv_sin = 1.0f / sinf(angle);
+    wa = sinf(wa * angle) * inv_sin;
+    wb = sinf(wb * angle) * inv_sin;
+  }
+  struct i3d_quat q = {
+    wa*q0.x + wb*q1.x, wa*q0.y + wb*q1.y,
+    wa*q0.z + wb*q1.z, wa*q0.w + wb*q1.w
+  };
+  if (dot > 0.9995f) {
+    float inv_len = 1.0f / sqrtf(i3d_quat_dot(q, q));
+    q = (struct i3d_quat){q.x*inv_len, q.y*inv_len, q.z*inv_len, q.w*inv_len};
+  }
+  i3d_quat_to_euler(q, out);
 }
 
 void rvn_cgsr_i3d_blend_trs(const struct rvn_cgsr_i3d_trs *a,
@@ -1477,11 +1543,57 @@ void rvn_cgsr_i3d_blend_trs(const struct rvn_cgsr_i3d_trs *a,
   for (uint32_t i = 0; i < count; ++i) {
     for (unsigned k = 0; k < 3; ++k) {
       out[i].t[k] = a[i].t[k] + (b[i].t[k] - a[i].t[k]) * alpha;
-      out[i].r[k] = a[i].r[k] + i3d_angle_delta(a[i].r[k], b[i].r[k]) * alpha;
       out[i].s[k] = a[i].s[k] + (b[i].s[k] - a[i].s[k]) * alpha;
     }
+    i3d_blend_rotation(a[i].r, b[i].r, alpha, out[i].r);
     out[i].parent = b[i].parent;
   }
+}
+
+static int i3d_compute_state_closes_loop(const struct rvn_cgsr *c, uint32_t state_index)
+{
+  if (!i3d_valid(c) || c->kind != RVN_CGSR_KIND_MODEL3D || !c->states ||
+      state_index >= c->state_count)
+    return 0;
+  uint32_t frames = c->states[state_index].anim_frames;
+  if (frames < 3u) return 0;
+  const uint8_t *base = c->raw + c->data_base;
+  uint32_t oc = le32(base + 44u);
+  uint64_t oo = 48u + (uint64_t)le32(base + 48u);
+  if (!i3d_range(c->data_size, oo, oc, 48u)) return 0;
+  for (uint32_t i = 0; i < oc; ++i) {
+    uint64_t ob = oo + (uint64_t)i * 48u;
+    uint64_t table = ob + 44u + le32(base + ob + 44u);
+    struct rvn_cgsr_i3d_trs a, b;
+    if (c->i3d_version == 1u) {
+      if (!i3d_eval_v1_frame(base, c->data_size, table, state_index, 0u, &a) ||
+          !i3d_eval_v1_frame(base, c->data_size, table, state_index, frames - 1u, &b))
+        return 0;
+    } else {
+      uint64_t keys;
+      uint32_t count;
+      if (!i3d_track(base, c->data_size, table, state_index, &keys, &count, &a.parent) &&
+          !i3d_track(base, c->data_size, table, 0u, &keys, &count, &a.parent))
+        return 0;
+      i3d_local_trs(base, keys, count, 0u, a.t, a.r, a.s);
+      i3d_local_trs(base, keys, count, frames - 1u, b.t, b.r, b.s);
+    }
+    for (unsigned k = 0; k < 3u; ++k)
+      if (!(fabsf(a.t[k] - b.t[k]) < 0.75f) ||
+          !(fabsf(a.s[k] - b.s[k]) < 0.05f)) return 0;
+    struct i3d_quat q0 = i3d_euler_to_quat(a.r), q1 = i3d_euler_to_quat(b.r);
+    float angle = 2.0f * acosf(fminf(1.0f, fabsf(i3d_quat_dot(q0, q1))));
+    if (!(angle < 5.0f * 3.14159265358979323846f / 180.0f)) return 0;
+  }
+  return 1;
+}
+
+int rvn_cgsr_i3d_state_closes_loop(const struct rvn_cgsr *c, uint32_t state_index)
+{
+  if (!c || c->kind != RVN_CGSR_KIND_MODEL3D || !c->states ||
+      state_index >= c->state_count)
+    return 0;
+  return c->states[state_index].loop_closed != 0u;
 }
 
 enum rvn_cgsr_err rvn_cgsr_i3d_eval_trs(const struct rvn_cgsr *c,
@@ -1524,13 +1636,15 @@ enum rvn_cgsr_err rvn_cgsr_i3d_eval_trs(const struct rvn_cgsr *c,
   if (!i3d_range(c->data_size, oo, oc, 48)) return RVN_CGSR_ERR_FORMAT;
   uint32_t frames = c->state_count ? c->states[state_index].anim_frames : 1;
   if (frames < 1) frames = 1;
+  uint32_t period = frames;
   if (loop && frames > 1) {
-    frame = fmodf(frame, (float)frames);
-    if (frame < 0) frame += (float)frames;
-    if (frame >= (float)frames) frame = 0;
+    if (frames >= 3u && rvn_cgsr_i3d_state_closes_loop(c, state_index)) period = frames - 1u;
+    frame = fmodf(frame, (float)period);
+    if (frame < 0) frame += (float)period;
+    if (frame >= (float)period) frame = 0;
   } else frame = fminf((float)(frames - 1u), fmaxf(0, frame));
   uint32_t f0 = (uint32_t)frame, f1 = f0 + 1u;
-  if (f1 >= frames) f1 = loop ? 0 : f0;
+  if (f1 >= period) f1 = loop ? 0u : f0;
   for (uint32_t i = 0; i < oc; ++i) {
     uint64_t ob = oo + (uint64_t)i * 48u;
     uint64_t table = ob + 44u + le32(base + ob + 44u);
@@ -1788,6 +1902,7 @@ static void i3d_triangle_fx(const struct i3d_vertex *a, const struct i3d_vertex 
       if (!no_z && z <= depth[at]) continue;
 
       const uint8_t white[4] = {255, 255, 255, 255};
+      uint8_t bsample[4];
       const uint8_t *sample = white;
       if (tex) {
         float u = aa * a->u + bb * b->u + cc * c->u + su;
@@ -1799,13 +1914,67 @@ static void i3d_triangle_fx(const struct i3d_vertex *a, const struct i3d_vertex 
           u = fminf(0.9999f, fmaxf(0.0f, uv_rect[0] + u * uv_rect[2]));
           v = fminf(0.9999f, fmaxf(0.0f, uv_rect[1] + v * uv_rect[3]));
         }
-        uint32_t tx = (uint32_t)(u * tex->w);
-        uint32_t ty = (uint32_t)(v * tex->h);
-        if (tx >= tex->w) tx = tex->w - 1u;
-        if (ty >= tex->h) ty = tex->h - 1u;
-        sample = tex->rgba + ((size_t)ty * tex->w + tx) * 4u;
-        if (alpha_mode && !tex_has_alpha && sample[0] == 0u &&
-            sample[1] == 0u && sample[2] == 0u) continue;
+        if (additive || alpha_mode) {
+          float fx = u * (float)tex->w - 0.5f, fy = v * (float)tex->h - 0.5f;
+          int32_t x0 = (int32_t)floorf(fx), y0 = (int32_t)floorf(fy);
+          float ax = fx - (float)x0, ay = fy - (float)y0;
+          int32_t x1 = x0 + 1, y1 = y0 + 1;
+          int32_t tw = (int32_t)tex->w, th = (int32_t)tex->h;
+          if (uv_rect && uv_rect[2] > 0.0f && uv_rect[3] > 0.0f) {
+            int32_t rx0 = (int32_t)floorf(uv_rect[0] * (float)tw);
+            int32_t ry0 = (int32_t)floorf(uv_rect[1] * (float)th);
+            int32_t rx1 = (int32_t)ceilf((uv_rect[0] + uv_rect[2]) * (float)tw) - 1;
+            int32_t ry1 = (int32_t)ceilf((uv_rect[1] + uv_rect[3]) * (float)th) - 1;
+            if (rx0 < 0) rx0 = 0; else if (rx0 >= tw) rx0 = tw - 1;
+            if (ry0 < 0) ry0 = 0; else if (ry0 >= th) ry0 = th - 1;
+            if (rx1 < rx0) rx1 = rx0; else if (rx1 >= tw) rx1 = tw - 1;
+            if (ry1 < ry0) ry1 = ry0; else if (ry1 >= th) ry1 = th - 1;
+            x0 = x0 < rx0 ? rx0 : (x0 > rx1 ? rx1 : x0);
+            x1 = x1 < rx0 ? rx0 : (x1 > rx1 ? rx1 : x1);
+            y0 = y0 < ry0 ? ry0 : (y0 > ry1 ? ry1 : y0);
+            y1 = y1 < ry0 ? ry0 : (y1 > ry1 ? ry1 : y1);
+          } else {
+            x0 = (x0 % tw + tw) % tw; x1 = (x1 % tw + tw) % tw;
+            y0 = (y0 % th + th) % th; y1 = (y1 % th + th) % th;
+          }
+          const uint8_t *p00 = tex->rgba + ((size_t)y0 * tex->w + (size_t)x0) * 4u;
+          const uint8_t *p10 = tex->rgba + ((size_t)y0 * tex->w + (size_t)x1) * 4u;
+          const uint8_t *p01 = tex->rgba + ((size_t)y1 * tex->w + (size_t)x0) * 4u;
+          const uint8_t *p11 = tex->rgba + ((size_t)y1 * tex->w + (size_t)x1) * 4u;
+          if (alpha_mode && !tex_has_alpha) {
+            float a00 = (p00[0] || p00[1] || p00[2]) ? (float)p00[3] : 0.0f;
+            float a10 = (p10[0] || p10[1] || p10[2]) ? (float)p10[3] : 0.0f;
+            float a01 = (p01[0] || p01[1] || p01[2]) ? (float)p01[3] : 0.0f;
+            float a11 = (p11[0] || p11[1] || p11[2]) ? (float)p11[3] : 0.0f;
+            float w00 = (1.0f - ax) * (1.0f - ay);
+            float w10 = ax * (1.0f - ay);
+            float w01 = (1.0f - ax) * ay;
+            float w11 = ax * ay;
+            float a_out = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+            if (a_out <= 0.5f) continue;
+            for (unsigned ch = 0; ch < 3u; ++ch) {
+              float rgb = (w00 * a00 * (float)p00[ch] + w10 * a10 * (float)p10[ch] +
+                           w01 * a01 * (float)p01[ch] + w11 * a11 * (float)p11[ch]) / a_out;
+              bsample[ch] = (uint8_t)fminf(255.0f, rgb + 0.5f);
+            }
+            bsample[3] = (uint8_t)fminf(255.0f, a_out + 0.5f);
+          } else {
+            for (unsigned ch = 0; ch < 4u; ++ch) {
+              float top = (float)p00[ch] + ((float)p10[ch] - (float)p00[ch]) * ax;
+              float bottom = (float)p01[ch] + ((float)p11[ch] - (float)p01[ch]) * ax;
+              bsample[ch] = (uint8_t)(top + (bottom - top) * ay + 0.5f);
+            }
+          }
+          sample = bsample;
+        } else {
+          uint32_t tx = (uint32_t)(u * tex->w);
+          uint32_t ty = (uint32_t)(v * tex->h);
+          if (tx >= tex->w) tx = tex->w - 1u;
+          if (ty >= tex->h) ty = tex->h - 1u;
+          sample = tex->rgba + ((size_t)ty * tex->w + tx) * 4u;
+          if (alpha_mode && !tex_has_alpha && sample[0] == 0u &&
+              sample[1] == 0u && sample[2] == 0u) continue;
+        }
       }
 
       float a_norm = ((float)sample[3] / 255.0f) * fminf(1.0f, fmaxf(0.0f, color[3]));
@@ -1834,8 +2003,12 @@ static void i3d_triangle_fx(const struct i3d_vertex *a, const struct i3d_vertex 
         if (v > 255.0f) v = 255.0f;
         if (v < 0.0f) v = 0.0f;
         if (additive) {
-          const float norm = v * (1.0f / 255.0f);
-          v = 255.0f * norm * sqrtf(norm) * 0.58f;
+          if (v < 5.0f) {
+            v = 0.0f;
+          } else {
+            const float norm = v * (1.0f / 255.0f);
+            v = 255.0f * powf(norm, 1.12f) * 0.94f;
+          }
         }
         src_rgb[k] = v;
         if ((unsigned)(v + 0.5f) > max_src) max_src = (unsigned)(v + 0.5f);
