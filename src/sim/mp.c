@@ -429,6 +429,285 @@ int rvn_mp_char_from_chr(struct rvn_mp_char *out, const struct rvn_chr *chr)
 }
 
 static int char_fields_valid(const struct rvn_mp_char *c);
+static int32_t calc_char_hp(const struct rvn_mp_char *c);
+
+static int mp_chr_write_stat(struct rvn_chr *chr, const char *tag, int32_t value)
+{
+  if (rvn_chr_set_stat(chr, tag, value)) return 1;
+  if (!chr || !chr->tail || chr->tail_len < 37u || chr->tail[36] == UINT8_MAX) return 0;
+  if (rvn_chr_stat_count(chr) != chr->tail[36]) return 0;
+  uint8_t entry[8];
+  uint32_t bits = (uint32_t)value;
+  for (size_t i = 0; i < 4u; ++i) entry[i] = (uint8_t)(bits >> (8u * i));
+  size_t tag_len = strlen(tag);
+  for (size_t i = 0; i < 4u; ++i)
+    entry[4u + i] = (uint8_t)((i < tag_len ? (uint8_t)tag[i] : 0u) ^ 0x80u);
+  size_t off = 37u + 8u * (size_t)chr->tail[36];
+  if (!rvn_chr_set_tail_bytes(chr, off, 0, entry, sizeof entry)) return 0;
+  ++chr->tail[36];
+  return 1;
+}
+
+enum { MP_RECORD_CAP = 512, MP_TREE_DEPTH = 64 };
+struct mp_record { size_t off, len, count_off, subtree_end; };
+struct mp_region { struct mp_record records[MP_RECORD_CAP]; size_t count, start, end; int framed; };
+
+static int mp_item_header(const uint8_t *item, size_t avail)
+{
+  static const uint8_t sig[4] = {0xc0, 0x04, 0x40, 0x00};
+  static const uint8_t ff4[4] = {0xff, 0xff, 0xff, 0xff};
+  static const uint8_t zeros[12] = {0};
+  if (avail < 62u) return 0;
+  uint16_t cls = chr_u16(item);
+  return cls >= 1u && cls <= 32u && !memcmp(item + 12u, sig, 4u) &&
+    !memcmp(item + 45u, ff4, 4u) && !memcmp(item + 16u, zeros, 12u) &&
+    !memcmp(item + 59u, zeros, 2u);
+}
+
+static int has_item_signature(const uint8_t *tail, size_t from, size_t to)
+{
+  for (size_t p = from; to - p >= 62u; ++p)
+    if (mp_item_header(tail + p, to - p)) return 1;
+  return 0;
+}
+
+static size_t mp_item_len(const uint8_t *item, size_t avail)
+{
+  if (!mp_item_header(item, avail)) return 0;
+  size_t len = 62u + (size_t)item[61] * 8u;
+  if (len > avail) return 0;
+  for (size_t i = 0; i < item[61]; ++i) {
+    int padded = 0;
+    for (size_t j = 0; j < 4u; ++j) {
+      unsigned ch = item[62u + i * 8u + 4u + j] ^ 0x80u;
+      if (!ch) { if (!j) return 0; padded = 1; }
+      else if (padded || !((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) return 0;
+    }
+  }
+  return len;
+}
+
+static int parse_mp_tree(const uint8_t *tail, size_t end, size_t *cur,
+                         struct mp_region *region, unsigned depth)
+{
+  if (depth >= MP_TREE_DEPTH || *cur > end || end - *cur < 4u) return 0;
+  size_t count_off = *cur;
+  uint32_t count = chr_u32(tail + *cur);
+  *cur += 4u;
+  if (count > 256u) return 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (*cur > end || end - *cur < 2u || tail[*cur] || tail[*cur + 1u] ||
+        region->count == MP_RECORD_CAP) return 0;
+    *cur += 2u;
+    size_t len = mp_item_len(tail + *cur, end - *cur);
+    if (!len) return 0;
+    size_t index = region->count++;
+    region->records[index] = (struct mp_record){*cur, len, count_off, 0};
+    *cur += len;
+    if (*cur < end && !(end - *cur >= 2u && !tail[*cur] && !tail[*cur + 1u] &&
+                        mp_item_len(tail + *cur + 2u, end - *cur - 2u)) &&
+        !parse_mp_tree(tail, end, cur, region, depth + 1u)) return 0;
+    region->records[index].subtree_end = *cur;
+  }
+  return 1;
+}
+
+static int find_mp_item_region(const uint8_t *tail, size_t start, size_t end,
+                               struct mp_region *region)
+{
+  memset(region, 0, sizeof *region);
+  region->start = end;
+  region->end = end;
+  size_t cur = start;
+  while (cur < end && region->count < MP_RECORD_CAP) {
+    size_t len = mp_item_len(tail + cur, end - cur);
+    if (!len) break;
+    region->records[region->count++] = (struct mp_record){cur, len, 0, cur + len};
+    cur += len;
+  }
+  if (region->count && !has_item_signature(tail, cur, end)) {
+    region->start = start; region->end = cur; region->framed = 0; return 0;
+  }
+  if (end - start >= 4u) {
+    for (size_t p = start; p <= end - 4u; ++p) {
+      region->count = 0;
+      cur = p;
+      if (parse_mp_tree(tail, end, &cur, region, 0) && cur == end && region->count) {
+        if (has_item_signature(tail, start, p)) { region->count = 0; return -1; }
+        region->start = p; region->framed = 1; return 0;
+      }
+    }
+  }
+  region->count = 0;
+  if (has_item_signature(tail, start, end)) return -1;
+  return 0;
+}
+
+static void mp_write_u32(uint8_t *p, uint32_t value)
+{
+  for (unsigned i = 0; i < 4u; ++i) p[i] = (uint8_t)(value >> (8u * i));
+}
+
+int rvn_mp_char_to_chr(const struct rvn_mp_char *in, const struct rvn_chr *template_opt,
+                       struct rvn_chr *out)
+{
+  if (!in || !out || !in->name[0] || !char_fields_valid(in)) return -1;
+  struct rvn_chr tmp;
+  rvn_chr_init(&tmp);
+  uint16_t archetype = 0x83u;
+  int known_archetype = 1;
+  if (mp_eq_ci(in->archetype, "Bayne")) archetype = 0x81u;
+  else if (mp_eq_ci(in->archetype, "Morganna")) archetype = 0x82u;
+  else if (mp_eq_ci(in->archetype, "Navarro")) archetype = 0x84u;
+  else if (!mp_eq_ci(in->archetype, "Locke")) known_archetype = 0;
+  if ((template_opt ? rvn_chr_clone(template_opt, &tmp) :
+       rvn_chr_build_default(&tmp, in->name, archetype)) != RVN_SAVE_OK ||
+      !rvn_chr_set_name(&tmp, in->name)) goto fail;
+  if (known_archetype) tmp.hdr_u16[2] = archetype;
+  const struct { const char *tag; int32_t value; } stats[] = {
+    {"LEV", (int32_t)in->level},
+    {"EXP", in->exp > INT32_MAX ? INT32_MAX : (int32_t)in->exp},
+    {"HLT", in->base_hp > 0 ? in->base_hp : calc_char_hp(in)},
+    {"MAN", in->base_mana > 0 ? in->base_mana : 25},
+    {"FAT", in->base_stamina > 0 ? in->base_stamina : 75},
+    {"STRN", in->strn}, {"CONS", in->cons}, {"AGIL", in->agil},
+    {"RFLX", in->rflx}, {"MIND", in->mind}, {"LUCK", in->luck}
+  };
+  for (size_t i = 0; i < sizeof stats / sizeof stats[0]; ++i)
+    if (!mp_chr_write_stat(&tmp, stats[i].tag, stats[i].value)) goto fail;
+
+  if (tmp.tail && tmp.tail_len >= 37u) {
+    size_t pos = 37u + (size_t)tmp.tail[36] * 8u;
+    if (pos <= tmp.tail_len) {
+      static const uint8_t sig[] = {0xc0u, 0x04u, 0x40u, 0x00u};
+      uint32_t remaining = in->gold;
+      if (!mp_item_len(tmp.tail + pos, tmp.tail_len - pos) &&
+          tmp.tail_len - pos >= 2u && tmp.tail[pos] == 1u && tmp.tail[pos + 1u] > 0u &&
+          2u + tmp.tail[pos + 1u] <= tmp.tail_len - pos)
+        pos += 2u + tmp.tail[pos + 1u];
+      struct mp_region region;
+      if (find_mp_item_region(tmp.tail, pos, tmp.tail_len, &region) != 0) goto fail;
+      uint32_t tmpl_gold = 0;
+      int has_gold_rec = 0;
+      for (size_t r = 0; r < region.count; ++r) {
+        const struct mp_record *record = &region.records[r];
+        const uint8_t *item = tmp.tail + record->off;
+        if (chr_u16(item) != 8u) continue;
+        const uint8_t *amount = NULL;
+        for (size_t off = 62u; off < record->len; off += 8u) {
+          uint8_t tag[4];
+          chr_decode_tag(item + off + 4u, tag);
+          if (memcmp(tag, "AMT", sizeof tag) == 0) amount = item + off;
+        }
+        uint32_t value = amount ? chr_u32(amount) : 1u;
+        tmpl_gold = value > UINT32_MAX - tmpl_gold ? UINT32_MAX : tmpl_gold + value;
+        has_gold_rec = 1;
+      }
+      int preserve_gold = has_gold_rec && tmpl_gold == remaining;
+      if (preserve_gold) remaining = 0;
+      size_t emitted = 0;
+      for (size_t r = 0; r < region.count; ++r) {
+        struct mp_record *record = &region.records[r];
+        pos = record->off;
+        size_t size = record->len;
+        uint8_t *item = tmp.tail + pos;
+        if (chr_u16(item) != 8u) { if (++emitted > 512u) goto fail; continue; }
+        if (preserve_gold) { if (++emitted > 512u) goto fail; continue; }
+        size_t amount_off = 0;
+        for (size_t off = 62u; off < size; off += 8u) {
+          uint8_t tag[4];
+          chr_decode_tag(item + off + 4u, tag);
+          if (memcmp(tag, "AMT", sizeof tag) == 0) amount_off = off;
+        }
+        if (!remaining) {
+          size_t delete_off = pos - (region.framed ? 2u : 0u);
+          size_t delete_end = pos + size;
+          if (region.framed) {
+            uint32_t count = chr_u32(tmp.tail + record->count_off);
+            uint32_t child_count = 0;
+            if (record->subtree_end > pos + size) {
+              size_t child_count_off = delete_end;
+              child_count = chr_u32(tmp.tail + child_count_off);
+              delete_end += 4u;
+              for (size_t d = r + 1u; d < region.count; ++d)
+                if (region.records[d].count_off == child_count_off)
+                  region.records[d].count_off = record->count_off;
+            }
+            if (!count || count - 1u > 256u || child_count > 256u - (count - 1u)) goto fail;
+            mp_write_u32(tmp.tail + record->count_off, count - 1u + child_count);
+          }
+          size_t delete_len = delete_end - delete_off;
+          if (!rvn_chr_set_tail_bytes(&tmp, delete_off, delete_len, NULL, 0)) goto fail;
+          region.end -= delete_len;
+          for (size_t j = r + 1u; j < region.count; ++j) {
+            region.records[j].off -= delete_len;
+            region.records[j].subtree_end -= delete_len;
+            if (region.framed && region.records[j].count_off > delete_off)
+              region.records[j].count_off -= delete_len;
+          }
+          continue;
+        }
+        uint32_t chunk = remaining > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : remaining;
+        if (amount_off) mp_write_u32(item + amount_off, chunk);
+        else {
+          uint8_t entry[8] = {0, 0, 0, 0, 'A' ^ 0x80, 'M' ^ 0x80, 'T' ^ 0x80, 0x80};
+          if (item[61] == UINT8_MAX) goto fail;
+          mp_write_u32(entry, chunk);
+          if (!rvn_chr_set_tail_bytes(&tmp, pos + size, 0, entry, sizeof entry)) goto fail;
+          region.end += sizeof entry;
+          ++tmp.tail[pos + 61u];
+          for (size_t j = r + 1u; j < region.count; ++j) {
+            region.records[j].off += sizeof entry;
+            region.records[j].subtree_end += sizeof entry;
+            if (region.framed && region.records[j].count_off >= pos + size)
+              region.records[j].count_off += sizeof entry;
+          }
+        }
+        remaining -= chunk;
+        if (++emitted > 512u) goto fail;
+      }
+      if (!region.count && !region.framed && remaining) {
+        uint8_t count[4] = {0};
+        region.start = tmp.tail_len;
+        region.framed = 1;
+        if (!rvn_chr_set_tail_bytes(&tmp, tmp.tail_len, 0, count, sizeof count)) goto fail;
+        region.end = tmp.tail_len;
+      }
+      while (remaining > 0) {
+        if (++emitted > 512u) goto fail;
+        uint32_t chunk = remaining > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : remaining;
+        uint8_t money_rec[72] = {0};
+        uint8_t *item = money_rec + 2u;
+        item[0] = 8;
+        memcpy(item + 12u, sig, sizeof sig);
+        memset(item + 45u, 0xff, 4u);
+        item[58] = 1; item[61] = 1;
+        mp_write_u32(item + 62u, chunk);
+        item[66] = 'A' ^ 0x80; item[67] = 'M' ^ 0x80;
+        item[68] = 'T' ^ 0x80; item[69] = 0x80;
+        if (region.framed) {
+          uint32_t root_count = chr_u32(tmp.tail + region.start);
+          if (root_count >= 256u) goto fail;
+          mp_write_u32(tmp.tail + region.start, root_count + 1u);
+        }
+        size_t insert_len = region.framed ? sizeof money_rec : sizeof money_rec - 2u;
+        if (!rvn_chr_set_tail_bytes(&tmp, region.end, 0,
+                                    money_rec + (region.framed ? 0u : 2u),
+                                    insert_len)) goto fail;
+        region.end += insert_len;
+        remaining -= chunk;
+      }
+      if (region.framed && emitted == 0 && region.end == region.start + 4u &&
+          !rvn_chr_set_tail_bytes(&tmp, region.start, 4u, NULL, 0)) goto fail;
+    }
+  }
+  rvn_chr_free(out);
+  *out = tmp;
+  return 0;
+fail:
+  rvn_chr_free(&tmp);
+  return -1;
+}
 static int opts_fields_valid(const struct rvn_mp_opts *o, uint32_t max_players_cap);
 
 static int mod_fields_valid(const struct rvn_mp_module *m)

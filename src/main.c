@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <SDL.h>
 
@@ -3529,6 +3530,25 @@ static void on_tick(uint64_t tick_index, void *ud)
       load_hud_orbs_from_vm(g_render.runtime->campaign);
     }
     if (load_rc >= 1) {
+      if (g_render.runtime->campaign && g_render.combatants && g_render.combatant_count > 0) {
+        struct rvn_campaign *camp = g_render.runtime->campaign;
+        struct rvn_combatant *hero = &g_render.combatants[0];
+        int32_t hp = hero->hp, mana = hero->mana, stamina = hero->stamina;
+        int32_t max_hp = hero->max_hp, max_mana = hero->max_mana, max_stamina = hero->max_stamina;
+        rvn_char_sheet_apply_to_combatant(&camp->sheet, &camp->prog_rules,
+                                          &camp->combat_rules, hero);
+        rvn_inv_sync_equipment(&camp->inv, &camp->items, hero);
+        hero->hp = hp;
+        hero->mana = mana;
+        hero->stamina = stamina;
+        if (max_hp > hero->max_hp) hero->max_hp = max_hp;
+        if (max_mana > hero->max_mana) hero->max_mana = max_mana;
+        if (max_stamina > hero->max_stamina) hero->max_stamina = max_stamina;
+        if (hero->max_hp < hp) hero->max_hp = hp;
+        if (hero->max_mana < mana) hero->max_mana = mana;
+        if (hero->max_stamina < stamina) hero->max_stamina = stamina;
+        sync_hero_gear_visuals();
+      }
       g_render.pending_act_count = 0u;
       if (g_render.combatants && g_render.combatant_count > 0) g_render.combatants[0].hold_block = 0u;
       memset(g_render.blood_decals, 0, sizeof g_render.blood_decals);
@@ -4409,10 +4429,33 @@ tick_runtime:
       coop_before[s][0] = g_render.runtime->coop.seats[s].nav.walker.x;
       coop_before[s][1] = g_render.runtime->coop.seats[s].nav.walker.y;
     }
+    uint64_t prev_camp_tp = (g_render.runtime && g_render.runtime->campaign) ?
+        g_render.runtime->campaign->teleports : 0u;
     rvn_app_runtime_tick(g_render.runtime, tick_index, g_render.walkmap,
                          g_render.combatants, g_render.combatant_count,
                          &g_render.char_catalog, g_render.have_spawn ? nav : NULL,
                          &g_render.combat_rng);
+    if (g_render.runtime && g_render.runtime->campaign && g_render.world_mut &&
+        g_render.runtime->campaign->teleports != prev_camp_tp &&
+        g_render.runtime->campaign->level_id != g_render.world_mut->level) {
+      if (switch_world_level(g_render.runtime->campaign->level_id,
+                             g_render.runtime->campaign->hero.x,
+                             g_render.runtime->campaign->hero.y,
+                             g_render.runtime->campaign->hero.z) != 0) {
+        struct rvn_campaign *camp = g_render.runtime->campaign;
+        size_t cube_idx = 0;
+        camp->level_id = g_render.world_mut->level;
+        if (nav) {
+          camp->hero.x = nav->walker.x;
+          camp->hero.y = nav->walker.y;
+          camp->hero.z = nav->walker.z;
+        }
+        camp->active_cube_valid = rvn_script_bank_find_cube(
+            &camp->scripts, NULL, camp->hero.x, camp->hero.y, camp->hero.z, 0, &cube_idx) != NULL;
+        camp->active_cube_index = (uint32_t)cube_idx;
+      }
+      if (g_render.failed) return;
+    }
     if (g_render.runtime->screen.should_quit) {
       rvn_platform_request_quit();
       return;
@@ -8338,6 +8381,42 @@ static int key_bound_in_table(const struct rvn_bind_table *t, SDL_Keycode sym)
   return 0;
 }
 
+static int paths_alias(const char *a, const char *b)
+{
+  struct stat sa, sb, da, db;
+  if (strcmp(a, b) == 0)
+    return 1;
+  if (stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+      sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino)
+    return 1;
+
+  char path_a[strlen(a) + 1], path_b[strlen(b) + 1];
+  strcpy(path_a, a);
+  strcpy(path_b, b);
+  char *paths[] = {path_a, path_b};
+  char *dirs[2], *bases[2];
+  for (int i = 0; i < 2; i++) {
+    size_t len = strlen(paths[i]);
+    while (len > 1 && paths[i][len - 1] == '/')
+      paths[i][--len] = '\0';
+    char *slash = strrchr(paths[i], '/');
+    if (!slash) {
+      dirs[i] = ".";
+      bases[i] = paths[i];
+    } else if (slash == paths[i]) {
+      dirs[i] = "/";
+      bases[i] = slash + 1;
+    } else {
+      *slash = '\0';
+      dirs[i] = paths[i];
+      bases[i] = slash + 1;
+    }
+  }
+  return stat(dirs[0], &da) == 0 && stat(dirs[1], &db) == 0 &&
+      da.st_dev == db.st_dev && da.st_ino == db.st_ino &&
+      strcmp(bases[0], bases[1]) == 0;
+}
+
 int main(int argc, char **argv)
 {
   struct rvn_app_settings app;
@@ -8347,6 +8426,8 @@ int main(int argc, char **argv)
   const char *settings_path = "revenant.ini";
   const char *data_dir = NULL;
   const char *spawn_loc = NULL;
+  const char *import_sav_path = NULL, *export_sav_path = NULL;
+  const char *import_chr_path = NULL, *export_chr_path = NULL;
   int32_t spawn_pos[3] = {0};
   int spawn_pos_given = 0;
   int level = 0;
@@ -8458,6 +8539,9 @@ int main(int argc, char **argv)
     if (strcmp(a, "--menu") == 0) {
       live_cfg.enable_menu = 1;
       live_cfg.initial_screen = RVN_SCREEN_MAIN_MENU;
+    } else if (strcmp(a, "--versus") == 0) {
+      live_cfg.versus_on = 1;
+      if (!coop_given && live_cfg.coop_seats < 2) live_cfg.coop_seats = 2;
     } else if (strcmp(a, "--endless") == 0) {
       live_cfg.endless_on = 1;
     } else if (strcmp(a, "--sword") == 0) {
@@ -8502,6 +8586,22 @@ int main(int argc, char **argv)
         return 2;
       }
       *field = (uint32_t)n;
+    } else if (strcmp(a, "--mp-module") == 0 || strcmp(a, "--import-sav") == 0 ||
+               strcmp(a, "--export-sav") == 0 || strcmp(a, "--import-chr") == 0 ||
+               strcmp(a, "--export-chr") == 0) {
+      if (i + 1 == argc || !argv[i + 1][0] || strncmp(argv[i + 1], "--", 2) == 0) {
+        fprintf(stderr, "revenantport: %s needs a path\n", a);
+        return 2;
+      }
+      const char *path = argv[++i];
+      if (strcmp(a, "--mp-module") == 0) {
+        live_cfg.mp_module_path = path;
+        if (!live_cfg.versus_on) live_cfg.versus_on = 1;
+        if (!coop_given && live_cfg.coop_seats < 2) live_cfg.coop_seats = 2;
+      } else if (strcmp(a, "--import-sav") == 0) import_sav_path = path;
+      else if (strcmp(a, "--export-sav") == 0) export_sav_path = path;
+      else if (strcmp(a, "--import-chr") == 0) import_chr_path = path;
+      else export_chr_path = path;
     } else if (strcmp(a, "--endless-module") == 0 || strcmp(a, "--save-dir") == 0 ||
                strcmp(a, "--movie") == 0) {
       if (i + 1 == argc || !argv[i + 1][0] || strncmp(argv[i + 1], "--", 2) == 0) {
@@ -8522,6 +8622,10 @@ int main(int argc, char **argv)
     live_requested = 1;
   }
 
+  if (export_sav_path && export_chr_path && paths_alias(export_sav_path, export_chr_path)) {
+    fprintf(stderr, "revenantport: --export-sav and --export-chr must use distinct paths\n");
+    return 2;
+  }
   if (spawn_pos_given && (!data_dir || (!spawn_loc && !level_explicit))) {
     fprintf(stderr, "revenantport: --spawn-pos requires --data and --level or --spawn\n");
     return 2;
@@ -8542,8 +8646,17 @@ int main(int argc, char **argv)
     fprintf(stderr, "revenantport: --data and --replay are exclusive\n");
     return 2;
   }
-  if (coop_given && (!data_dir || (!spawn_loc && !spawn_pos_given))) {
-    fprintf(stderr, "revenantport: --coop requires --data and --spawn or --spawn-pos\n");
+  if (coop_given && (!data_dir || (!spawn_loc && !spawn_pos_given &&
+                                 (!live_cfg.mp_module_path || !*live_cfg.mp_module_path)))) {
+    fprintf(stderr, "revenantport: --coop requires --data and --spawn, --spawn-pos or --mp-module\n");
+    return 2;
+  }
+  if (live_cfg.versus_on && (!data_dir || (!spawn_loc && !spawn_pos_given && !live_cfg.mp_module_path))) {
+    fprintf(stderr, "revenantport: --versus requires --data and --spawn, --spawn-pos, or --mp-module\n");
+    return 2;
+  }
+  if (live_cfg.mp_module_path && *live_cfg.mp_module_path && !data_dir) {
+    fprintf(stderr, "revenantport: --mp-module requires --data\n");
     return 2;
   }
   if (live_cfg.endless_on && !data_dir) {
@@ -8701,6 +8814,57 @@ int main(int argc, char **argv)
         rvn_catalog_free(&catalog);
         have_catalog = 0;
       }
+    }
+    if (live_cfg.mp_module_path && *live_cfg.mp_module_path) {
+      struct rvn_vfs mp_vfs;
+      struct rvn_mp_module *mp_mod = calloc(1, sizeof *mp_mod);
+      struct rvn_world mp_world;
+      struct rvn_walkmap mp_walkmap;
+      int spawned = 0;
+      int32_t mp_level = 0;
+      rvn_vfs_init(&mp_vfs);
+      rvn_world_init(&mp_world);
+      rvn_walkmap_init(&mp_walkmap);
+      if (mp_mod) rvn_mp_module_init(mp_mod);
+      if (!mp_mod || !have_catalog ||
+          (rvn_vfs_mount_zip(&mp_vfs, live_cfg.mp_module_path) != RVN_VFS_OK &&
+           rvn_vfs_mount_dir(&mp_vfs, live_cfg.mp_module_path) != RVN_VFS_OK) ||
+          rvn_mp_module_load_vfs(&mp_vfs, "module.def", mp_mod) != 0 ||
+          mp_mod->startpos_count == 0)
+        goto mp_arena_done;
+      mp_level = mp_mod->startpos[0].level;
+      if (rvn_world_load_vfs(&mp_vfs, mp_level, &mp_world) != RVN_WORLD_OK ||
+          rvn_walkmap_build_dir(data_dir, &mp_world, &catalog, &mp_walkmap) != RVN_WALK_OK)
+        goto mp_arena_done;
+      for (size_t i = 0; i < mp_mod->startpos[0].point_count; ++i) {
+        struct rvn_mp_point pt = mp_mod->startpos[0].points[i];
+        if (spawn_nav(&nav, &mp_walkmap, mp_level, pt.x, pt.y, pt.z) == RVN_WALK_OK) {
+          spawned = 1;
+          break;
+        }
+      }
+mp_arena_done:
+      rvn_vfs_destroy(&mp_vfs);
+      free(mp_mod);
+      if (!spawned) {
+        rvn_world_free(&mp_world);
+        rvn_walkmap_free(&mp_walkmap);
+        fprintf(stderr, "revenantport: multiplayer arena load or spawn failed\n");
+        goto cleanup_world;
+      }
+      rvn_world_free(&world);
+      world = mp_world;
+      rvn_walkmap_free(&walkmap);
+      walkmap = mp_walkmap;
+      level = mp_level;
+      g_render.have_spawn = 1;
+      g_render.nav = &nav;
+      g_render.walkmap = &walkmap;
+      g_render.world_ptr = &world;
+      if (have_catalog && !player_t) player_t = select_heroes(&catalog);
+      printf("MP_ARENA module=%s level=%d sectors=%u entities=%u spawn=%d,%d,%d\n",
+             live_cfg.mp_module_path, level, world.sector_count, world.entity_count,
+             nav.walker.x, nav.walker.y, nav.walker.z);
     }
     if (g_render.runtime && live_cfg.endless_on && live_cfg.abyssal_depth > 0) {
       if (rvn_app_runtime_prepare_abyssal_floor(g_render.runtime, &world, &walkmap,
@@ -8861,6 +9025,35 @@ int main(int argc, char **argv)
       fprintf(stderr, "revenantport: app runtime world init failed: %s\n", err);
       goto cleanup_platform;
     }
+    if (import_sav_path) {
+      int32_t old_level = g_render.world_mut ? g_render.world_mut->level : 0;
+      int sav_rc = rvn_app_runtime_import_retail_sav_live(g_render.runtime, g_render.world_mut,
+          g_render.walkmap_mut, g_render.catalog, g_render.combatants,
+          g_render.combatant_count, g_render.have_spawn ? &nav : NULL, import_sav_path);
+      if (sav_rc < 0) {
+        fprintf(stderr, "revenantport: failed to import SAV '%s'\n", import_sav_path);
+        goto cleanup_platform;
+      }
+      if (sav_rc == 1 || (g_render.world_mut && g_render.world_mut->level != old_level)) {
+        rebuild_loaded_world_view();
+        if (g_render.failed) goto cleanup_platform;
+        rvn_app_runtime_apply_combat_roster(g_render.runtime, g_render.combatants,
+                                            g_render.combatant_count);
+        if (g_render.combatants && g_render.combatant_count &&
+            g_render.runtime->saved_roster && g_render.runtime->saved_roster_count &&
+            g_render.runtime->saved_roster[0].char_idx >= 0)
+          g_render.combatants[0].char_idx = g_render.runtime->saved_roster[0].char_idx;
+      }
+      sync_hero_gear_visuals();
+    }
+    if (import_chr_path) {
+      if (rvn_app_runtime_import_retail_chr_live(g_render.runtime, g_render.combatants,
+          g_render.combatant_count, g_render.have_spawn ? &nav : NULL, import_chr_path) != 0) {
+        fprintf(stderr, "revenantport: failed to import CHR '%s'\n", import_chr_path);
+        goto cleanup_platform;
+      }
+      sync_hero_gear_visuals();
+    }
     {
       struct rvn_screen_options *opts = &g_render.runtime->screen.opts;
       const char *sections[] = {"audio", "audio", "video", "gameplay", "video", "video"};
@@ -8953,6 +9146,26 @@ int main(int argc, char **argv)
       printf("RESULT ticks=%" PRIu64 " rate=%ld present=%s frames=%" PRIu64
              " cmds=%" PRIu64 "\n",
              executed, app.tick_rate, pbe, frames, g_input.cmds);
+  }
+  if (!rc && g_render.runtime) {
+    int export_paths_alias = export_sav_path && export_chr_path &&
+        paths_alias(export_sav_path, export_chr_path);
+    if (export_paths_alias) {
+      fprintf(stderr, "revenantport: --export-sav and --export-chr refer to the same file\n");
+      rc = 1;
+    }
+    if (export_sav_path && !export_paths_alias &&
+        rvn_app_runtime_export_retail_sav_live(g_render.runtime, g_render.combatants,
+            g_render.combatant_count, g_render.have_spawn ? &nav : NULL, export_sav_path) != 0) {
+      fprintf(stderr, "revenantport: failed to export SAV '%s'\n", export_sav_path);
+      rc = 1;
+    }
+    if (export_chr_path && !export_paths_alias &&
+        rvn_app_runtime_export_retail_chr_live(g_render.runtime, g_render.combatants,
+            g_render.combatant_count, g_render.have_spawn ? &nav : NULL, export_chr_path) != 0) {
+      fprintf(stderr, "revenantport: failed to export CHR '%s'\n", export_chr_path);
+      rc = 1;
+    }
   }
   flush_runtime_settings();
 cleanup_platform:

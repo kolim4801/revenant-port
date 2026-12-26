@@ -2,7 +2,7 @@
 # revenantport build: C11, CMake + Ninja, family warn level.
 # The src/ tree mirrors MASTER-PLAN §6 1:1 — one static lib per component.
 cmake_minimum_required(VERSION 3.20)
-project(revenantport VERSION 1.0.0 LANGUAGES C)
+project(revenantport VERSION 1.0.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

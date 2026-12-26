@@ -6,7 +6,7 @@
 
 #define RVN_VERSION_MAJOR 1
 #define RVN_VERSION_MINOR 0
-#define RVN_VERSION_PATCH 0
-#define RVN_VERSION_STR "1.0.0"
+#define RVN_VERSION_PATCH 1
+#define RVN_VERSION_STR "1.0.1"
 
 #endif /* RVN_VERSION_H */

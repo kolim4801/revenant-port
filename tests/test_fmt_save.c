@@ -93,6 +93,157 @@ static void synthetic(void)
     rvn_sav_free(&sav);
 }
 
+static void synthetic_builders(void)
+{
+    struct rvn_chr c = {0}, clone = {0}, parsed = {0};
+    struct rvn_sav s = {0}, copy = {0}, readback = {0};
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    uint16_t face, level;
+    int32_t value;
+    struct rvn_sav_player_info info;
+    CHECK(rvn_chr_build_default(&c, "A", 0x81) == RVN_SAVE_OK);
+    CHECK(rvn_chr_clone(&c, &clone) == RVN_SAVE_OK && clone.tail != c.tail);
+    uint16_t body = c.body_size, primary = c.primary_size;
+    const char *names[] = {"Longer Hero", "Z"};
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK(rvn_chr_set_name(&clone, names[i]));
+        CHECK(clone.body_size == body - 1u + strlen(names[i]));
+        CHECK(clone.primary_size == primary - 1u + strlen(names[i]));
+        CHECK(rvn_chr_write(&clone, &bytes, &len) == RVN_SAVE_OK);
+        CHECK(rvn_chr_parse(bytes, len, &parsed) == RVN_SAVE_OK);
+        CHECK(strcmp(parsed.name, names[i]) == 0 && parsed.body_size == clone.body_size &&
+              parsed.primary_size == clone.primary_size);
+        free(bytes);
+    }
+    CHECK(rvn_chr_set_pose(&clone, 5, 123, 456, 7, 42));
+    CHECK(rvn_chr_get_level_face(&clone, &face, &level) && face == 42 && level == 5);
+    CHECK(clone.x == 123 && clone.y == 456 && clone.z == 7 && c.x != clone.x);
+    s.version = RVN_SAVE_VERSION;
+    CHECK(rvn_sav_build_default_player_tail(&s, "Hero", 2, 10, 20, 3, 4) == RVN_SAVE_OK);
+    CHECK(rvn_sav_inspect_player(&s, &info) && info.tail_off == 8 &&
+          info.x == 10 && info.y == 20 && info.z == 3 && info.level_id == 2 && info.face == 4);
+    CHECK(rvn_sav_player_find_stat(&s, "HLT", &value));
+    CHECK(rvn_sav_clone(&s, &copy) == RVN_SAVE_OK && copy.tail != s.tail);
+    CHECK(rvn_sav_player_set_stat(&copy, "HLT", 123));
+    CHECK(rvn_sav_player_set_pose(&copy, 5, 30, 40, 6, 7));
+    CHECK(rvn_sav_player_find_stat(&s, "HLT", &value) && value != 123);
+    CHECK(rvn_sav_write(&copy, &bytes, &len) == RVN_SAVE_OK);
+    CHECK(rvn_sav_parse(bytes, len, &readback) == RVN_SAVE_OK);
+    CHECK(rvn_sav_inspect_player(&readback, &info) && info.level_id == 5 &&
+          info.x == 30 && info.y == 40 && info.z == 6 && info.face == 7);
+    CHECK(rvn_sav_player_find_stat(&readback, "HLT", &value) && value == 123);
+    free(bytes);
+    rvn_chr_free(&c); rvn_chr_free(&clone); rvn_chr_free(&parsed);
+    rvn_sav_free(&s); rvn_sav_free(&copy); rvn_sav_free(&readback);
+}
+
+static void check_sav_renames(const struct rvn_sav *original)
+{
+    struct rvn_sav baseline = {0}, renamed = {0}, parsed = {0};
+    struct rvn_sav_player_info before, after;
+    CHECK(rvn_sav_clone(original, &baseline) == RVN_SAVE_OK);
+    CHECK(rvn_sav_inspect_player(&baseline, &before));
+    if (before.name_len < 2 || before.name_len == RVN_CHR_MAX_NAME) {
+        CHECK(rvn_sav_player_set_name(&baseline, "Hero"));
+        CHECK(rvn_sav_inspect_player(&baseline, &before));
+    }
+
+    size_t lengths[] = {before.name_len - 1u, before.name_len, before.name_len + 1u};
+    size_t old_fields = before.tail_off + 16u + before.name_len;
+    size_t suffix_len = baseline.tail_len - old_fields;
+    for (size_t i = 0; i < sizeof lengths / sizeof lengths[0]; ++i) {
+        char name[RVN_CHR_MAX_NAME + 1];
+        memset(name, before.name[0] == 'R' ? 'S' : 'R', lengths[i]);
+        name[lengths[i]] = '\0';
+        CHECK(rvn_sav_clone(&baseline, &renamed) == RVN_SAVE_OK);
+        CHECK(rvn_sav_player_set_name(&renamed, name));
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        CHECK(rvn_sav_write(&renamed, &bytes, &len) == RVN_SAVE_OK);
+        CHECK(rvn_sav_parse(bytes, len, &parsed) == RVN_SAVE_OK);
+        free(bytes);
+        CHECK(rvn_sav_inspect_player(&parsed, &after));
+        CHECK(strcmp(after.name, name) == 0 && after.tail_off == before.tail_off);
+        CHECK(after.body_size == before.body_size - before.name_len + lengths[i]);
+        CHECK(after.primary_size == (before.primary_size ?
+              before.primary_size - before.name_len + lengths[i] : 0));
+        CHECK(after.x == before.x && after.y == before.y && after.z == before.z &&
+              after.face == before.face && after.level_id == before.level_id);
+        CHECK(after.stat_count == before.stat_count);
+        size_t new_fields = after.tail_off + 16u + after.name_len;
+        CHECK(parsed.tail_len == new_fields + suffix_len);
+        CHECK(memcmp(parsed.tail, baseline.tail, before.tail_off + 8u) == 0);
+        CHECK(memcmp(parsed.tail + new_fields, baseline.tail + old_fields, suffix_len) == 0);
+        CHECK(parsed.var_count == baseline.var_count);
+        for (size_t v = 0; v < baseline.var_count; ++v) {
+            CHECK(strcmp(parsed.vars[v].name, baseline.vars[v].name) == 0);
+            CHECK(parsed.vars[v].value == baseline.vars[v].value);
+        }
+    }
+    CHECK(!rvn_sav_player_set_name(&renamed, ""));
+    rvn_sav_free(&baseline);
+    rvn_sav_free(&renamed);
+    rvn_sav_free(&parsed);
+}
+
+static void synthetic_sav_rename(void)
+{
+    static const uint8_t trailing[] = {0x13, 0x37, 0x00, 0xf0};
+    struct rvn_sav s = {0};
+    CHECK(rvn_sav_parse(sav_bytes, sizeof sav_bytes, &s) == RVN_SAVE_OK);
+    CHECK(rvn_sav_build_default_player_tail(&s, "Hero", 2, 10, 20, 3, 4) == RVN_SAVE_OK);
+    CHECK(rvn_sav_player_set_stat(&s, "HLT", 123));
+    uint8_t *tail = realloc(s.tail, s.tail_len + sizeof trailing);
+    CHECK(tail != NULL);
+    s.tail = tail;
+    memcpy(s.tail + s.tail_len, trailing, sizeof trailing);
+    s.tail_len += sizeof trailing;
+    check_sav_renames(&s);
+    rvn_sav_free(&s);
+}
+
+static void owner_player(const struct rvn_sav *original, int demo)
+{
+    struct rvn_sav copy = {0}, parsed = {0};
+    struct rvn_sav_player_info before, after;
+    int32_t value;
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    CHECK(rvn_sav_inspect_player(original, &before));
+    CHECK(before.tail_off == (demo ? 84u : 8u));
+    CHECK(before.x == (demo ? 1952 : 1212) && before.y == (demo ? 21080 : 545) &&
+          before.z == (demo ? 36 : 17) && before.level_id == (demo ? 10 : 2) &&
+          before.stat_count == (demo ? 88 : 90));
+    CHECK(rvn_sav_player_find_stat(original, "HLT", &value) && value == (demo ? 230 : 25));
+    CHECK(rvn_sav_player_find_stat(original, demo ? "LEV" : "STRN", &value) &&
+          value == (demo ? 6 : 16));
+    if (demo) CHECK(rvn_sav_player_find_stat(original, "ATKL", &value) && value == 18);
+    CHECK(rvn_sav_clone(original, &copy) == RVN_SAVE_OK);
+    CHECK(rvn_sav_player_set_stat(&copy, "HLT", demo ? 240 : 180));
+    if (!demo) {
+        CHECK(rvn_sav_player_set_pose(&copy, 5, 1300, 600, 20, before.face));
+        CHECK(rvn_sav_player_set_stat(&copy, "LEV", 4));
+        CHECK(rvn_sav_player_set_stat(&copy, "EXP", 4500));
+        CHECK(rvn_sav_player_set_stat(&copy, "ATKL", 3));
+    }
+    CHECK(rvn_sav_write(&copy, &bytes, &len) == RVN_SAVE_OK);
+    CHECK(rvn_sav_parse(bytes, len, &parsed) == RVN_SAVE_OK);
+    CHECK(rvn_sav_inspect_player(&parsed, &after));
+    CHECK(rvn_sav_player_find_stat(&parsed, "HLT", &value) && value == (demo ? 240 : 180));
+    if (!demo) {
+        CHECK(after.x == 1300 && after.y == 600 && after.z == 20 && after.level_id == 5);
+        CHECK(rvn_sav_player_find_stat(&parsed, "LEV", &value) && value == 4);
+        CHECK(rvn_sav_player_find_stat(&parsed, "EXP", &value) && value == 4500);
+        CHECK(rvn_sav_player_find_stat(&parsed, "ATKL", &value) && value == 3);
+    } else CHECK(memcmp(original->tail, parsed.tail, 80) == 0);
+    CHECK(before.items_off <= original->tail_len && after.items_off <= parsed.tail_len);
+    CHECK(original->tail_len - before.items_off == parsed.tail_len - after.items_off);
+    CHECK(memcmp(original->tail + before.items_off, parsed.tail + after.items_off,
+                 original->tail_len - before.items_off) == 0);
+    free(bytes); rvn_sav_free(&copy); rvn_sav_free(&parsed);
+}
+
 static void synthetic_chr_stats(void)
 {
     enum { TAIL_AT = 44, STATS_AT = TAIL_AT + 37, ANIM_AT = STATS_AT + 3 * 8 };
@@ -378,11 +529,13 @@ static void owner_corpus(const char *root)
             } else {
                 struct rvn_sav sav = {0};
                 sav_round_trip(buf, len, &sav);
+                owner_player(&sav, demo);
                 const char *base = strrchr(file, '/');
                 CHECK(equal_folded(base ? base + 1 : file, "newgame.sav"));
                 if (i == 0) {
                     CHECK(len == 2396 && sav.var_count == 82);
                     CHECK(strcmp(sav.module_name, "ahkuilon") == 0);
+                    check_sav_renames(&sav);
                     ++ahkuilon_save;
                 } else {
                     CHECK(demo && len == 3686 && sav.var_count == 61);
@@ -415,6 +568,8 @@ static void owner_corpus(const char *root)
 int main(int argc, char **argv)
 {
     synthetic();
+    synthetic_builders();
+    synthetic_sav_rename();
     synthetic_chr_stats();
     adversarial();
     const char *owner = getenv("RVN_OWNER_DIR");

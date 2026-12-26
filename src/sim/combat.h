@@ -160,6 +160,9 @@ struct rvn_combatant {
     int32_t char_idx;
     uint32_t world_entity;
     uint8_t is_player;
+    uint8_t pvp_opt_in;
+    int32_t last_attacker_idx;
+    int32_t poison_attacker_idx;
     uint16_t weapon_mask;
     int32_t level, x, y, z;
     enum rvn_facing facing;

@@ -142,6 +142,8 @@ uint64_t rvn_mp_hash_join_key(const char *key);
 void rvn_mp_char_defaults(struct rvn_mp_char *c, const char *name,
                           const char *archetype);
 int rvn_mp_char_from_chr(struct rvn_mp_char *out, const struct rvn_chr *chr);
+int rvn_mp_char_to_chr(const struct rvn_mp_char *in, const struct rvn_chr *template_opt,
+                       struct rvn_chr *out);
 
 int rvn_mp_session_init(struct rvn_mp_session *s, const struct rvn_mp_module *mod,
                         const struct rvn_mp_opts *opts_opt, uint64_t seed);

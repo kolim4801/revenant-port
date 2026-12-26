@@ -1341,6 +1341,184 @@ static int check_endless_coop_combat(struct fixture *f)
     return status ? -1 : 0;
 }
 
+static int check_local_versus(struct fixture *f)
+{
+    static struct rvn_char_def defs[] = {
+        { .groups = "player", .enemies = "monster", .attack_count = 1 }
+    };
+    static struct rvn_char_attack attacks[] = {
+        { .weapon_mask = RVN_WM_HAND, .impact_tick = 3, .next_wait_ticks = 6 }
+    };
+    static const struct rvn_char_catalog chars = {
+        .chars = defs, .char_count = 1, .attacks = attacks, .attack_count = 1
+    };
+    struct rvn_screen_mgr screen;
+    struct rvn_screen_item items[RVN_SCREEN_MAX_ITEMS];
+    struct rvn_cmd cmd = {
+        .kind = RVN_DEV_PAD, .edge = RVN_EDGE_PRESS, .action = RVN_ACT_MENU_CONFIRM
+    };
+    rvn_screen_init(&screen, WIDTH, HEIGHT);
+    CHECK(rvn_screen_push(&screen, RVN_SCREEN_MP_LOBBY) == 0);
+    CHECK(rvn_screen_items(&screen, items, RVN_SCREEN_MAX_ITEMS) >= 3);
+    CHECK(strcmp(items[0].label, "Start Co-op") == 0 &&
+          strcmp(items[2].label, "Ruleset: Co-op") == 0);
+    screen.focus[screen.depth - 1] = 2;
+    CHECK(rvn_screen_handle_cmd(&screen, &cmd) == 1);
+    CHECK(rvn_screen_items(&screen, items, RVN_SCREEN_MAX_ITEMS) >= 3);
+    CHECK(screen.mp_ruleset_idx == 1 && strcmp(items[0].label, "Start Versus") == 0 &&
+          strcmp(items[2].label, "Ruleset: Versus") == 0);
+    CHECK(rvn_screen_handle_cmd(&screen, &cmd) == 1);
+    CHECK(rvn_screen_items(&screen, items, RVN_SCREEN_MAX_ITEMS) >= 3);
+    CHECK(screen.mp_ruleset_idx == 2 && strcmp(items[0].label, "Start Duel") == 0 &&
+          strcmp(items[2].label, "Ruleset: Duel/PK") == 0);
+
+    const struct rvn_app_live_cfg cfg = { .versus_on = 1, .coop_seats = 3 };
+    f->rt = rvn_app_runtime_create(&cfg, WIDTH, HEIGHT);
+    CHECK(f->rt && rvn_app_runtime_init_world(f->rt, NULL, &f->walkmap, NULL, &chars,
+                                              &f->nav, 0, NULL, 0) == 0);
+    CHECK(f->rt->coop_active == 1 && f->rt->mp_active == 1 &&
+          f->rt->versus_pking == RVN_MP_PK_ALL);
+    snprintf(f->actors[0].name, sizeof f->actors[0].name, "%s", "Campaign Hero");
+    f->actors[0].hp = 73; f->actors[0].max_hp = 120;
+    rvn_app_runtime_apply_combat_roster(f->rt, f->actors, 1);
+    f->nav = f->rt->coop.seats[0].nav;
+    f->actors[0].hp = 10; f->actors[0].max_hp = 100; f->actors[0].char_idx = 0;
+    struct rvn_combatant *attacker = &f->rt->coop_combatants[1];
+    attacker->x = f->actors[0].x + 24; attacker->y = f->actors[0].y; attacker->z = f->actors[0].z;
+    f->rt->coop.seats[1].nav.walker.x = attacker->x;
+    f->rt->coop.seats[1].nav.walker.y = attacker->y;
+    f->rt->coop.seats[1].nav.walker.z = attacker->z;
+    f->rt->coop_combatants[2].x = attacker->x + 250;
+    f->rt->coop.seats[2].nav.walker.x = f->rt->coop_combatants[2].x;
+    cmd.seat = 1; cmd.action = RVN_ACT_ATTACK;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    struct rvn_combatant *out_of_arc = &f->rt->coop_combatants[2];
+    out_of_arc->x = attacker->x + 12; out_of_arc->y = attacker->y;
+    f->rt->coop.seats[2].nav.walker.x = out_of_arc->x;
+    f->rt->coop.seats[2].nav.walker.y = out_of_arc->y;
+    const int32_t out_of_arc_hp = out_of_arc->hp;
+    struct rvn_combat_rules rules;
+    rvn_combat_rules_defaults(&rules);
+    for (uint64_t t = 1; t <= 6; ++t) {
+        rvn_app_runtime_step_combat(f->rt, t, f->actors, 1, &rules, &chars, NULL);
+        rvn_app_runtime_tick(f->rt, t, &f->walkmap, f->actors, 1, &chars, &f->nav, NULL);
+    }
+    CHECK(f->actors[0].hp == 0 && f->rt->seat_kills[1] == 1 && f->rt->seat_deaths[0] == 1);
+    CHECK(out_of_arc->hp == out_of_arc_hp);
+    CHECK(f->rt->mp.chars[0].corpse_present == 1 && f->rt->mp.chars[0].corpse_gold > 0);
+    const uint32_t gold = f->rt->mp.chars[1].gold;
+    const uint32_t corpse_gold = f->rt->mp.chars[0].corpse_gold;
+    cmd.action = RVN_ACT_INTERACT; cmd.seat = 1;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    CHECK(f->rt->mp.chars[1].gold == gold + corpse_gold);
+    for (uint64_t t = 7; t < 99; ++t)
+        rvn_app_runtime_tick(f->rt, t, &f->walkmap, f->actors, 1, &chars, &f->nav, NULL);
+    CHECK(f->rt->coop.seats[0].alive == 1 && f->actors[0].hp > 0 && f->rt->coop.split == 0);
+    CHECK(rvn_screen_push(&f->rt->screen, RVN_SCREEN_MP_LOBBY) == 0);
+    f->rt->screen.mp_ruleset_idx = 0;
+    f->rt->screen.focus[f->rt->screen.depth - 1u] = 0;
+    cmd.action = RVN_ACT_MENU_CONFIRM; cmd.seat = 0; cmd.edge = RVN_EDGE_PRESS;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    rvn_app_runtime_tick(f->rt, 100, &f->walkmap, f->actors, 1, &chars, &f->nav, NULL);
+    CHECK(strcmp(f->actors[0].name, "Campaign Hero") == 0 &&
+          f->actors[0].hp == 73 && f->actors[0].max_hp == 120);
+    const uint64_t blank = clear_frame(f);
+    rvn_app_runtime_draw_ui(f->rt, &f->frame, &f->font, WIDTH, HEIGHT);
+    CHECK(rvn_frame_hash(&f->frame) != blank);
+    rvn_app_runtime_destroy(f->rt); f->rt = NULL;
+    reset_actors(f);
+
+    const struct rvn_app_live_cfg selectable = { .versus_on = 2, .coop_seats = 2 };
+    f->rt = rvn_app_runtime_create(&selectable, WIDTH, HEIGHT);
+    CHECK(f->rt && rvn_app_runtime_init_world(f->rt, NULL, &f->walkmap, NULL, &chars,
+                                              &f->nav, 0, NULL, 0) == 0);
+    rvn_app_runtime_apply_combat_roster(f->rt, f->actors, 1);
+    CHECK(strcmp(f->actors[0].name, f->rt->mp.chars[0].name) == 0 &&
+          f->actors[0].max_hp == f->rt->coop.seats[0].max_hp);
+    attacker = &f->rt->coop_combatants[1];
+    attacker->x = f->actors[0].x + 24; attacker->y = f->actors[0].y; attacker->z = f->actors[0].z;
+    f->rt->coop.seats[1].nav.walker.x = attacker->x;
+    f->rt->coop.seats[1].nav.walker.y = attacker->y;
+    f->rt->coop.seats[1].nav.walker.z = attacker->z;
+    f->rt->coop.seats[1].nav.facing = RVN_FACE_W;
+    attacker->facing = RVN_FACE_W;
+    f->actors[0].char_idx = 0;
+    const int32_t hp = f->actors[0].hp;
+    attacker->state = RVN_COMBAT_WINDUP; attacker->state_tick = 2;
+    attacker->state_duration = 6; attacker->active_attack = 0; attacker->hit_resolved = 0;
+    rvn_app_runtime_step_combat(f->rt, 1, f->actors, 1, &rules, &chars, NULL);
+    CHECK(f->actors[0].hp == hp);
+    CHECK(rvn_screen_push(&f->rt->screen, RVN_SCREEN_MP_LOBBY) == 0);
+    f->rt->screen.focus[f->rt->screen.depth - 1u] = 3;
+    cmd.action = RVN_ACT_MENU_CONFIRM; cmd.edge = RVN_EDGE_PRESS; cmd.seat = 0;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    cmd.seat = 1;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    f->rt->screen.focus[f->rt->screen.depth - 1u] = 0;
+    cmd.action = RVN_ACT_MENU_CONFIRM;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    CHECK(f->rt->mp.chars[0].pk_opt_in == 1 && f->rt->mp.chars[1].pk_opt_in == 1);
+    attacker->state = RVN_COMBAT_WINDUP; attacker->state_tick = 2;
+    attacker->state_duration = 6; attacker->active_attack = 0; attacker->hit_resolved = 0;
+    rvn_app_runtime_step_combat(f->rt, 2, f->actors, 1, &rules, &chars, NULL);
+    CHECK(f->actors[0].hp < hp);
+    f->actors[0].hp = 1; f->actors[0].poison_ticks = 1;
+    attacker->state = RVN_COMBAT_IDLE;
+    rvn_app_runtime_step_combat(f->rt, 3, f->actors, 1, &rules, &chars, NULL);
+    CHECK(f->actors[0].hp == 0 && f->rt->seat_kills[1] == 0 &&
+          f->rt->mp.chars[0].corpse_present == 0);
+    for (uint64_t t = 4; t < 8; ++t)
+        rvn_app_runtime_tick(f->rt, t, &f->walkmap, f->actors, 1, &chars, &f->nav, NULL);
+    CHECK(f->actors[0].hp == 0);
+    f->actors[0].hp = hp; f->actors[0].state = RVN_COMBAT_IDLE;
+    f->rt->coop.seats[0].alive = 1;
+    CHECK(rvn_screen_push(&f->rt->screen, RVN_SCREEN_MP_LOBBY) == 0);
+    f->rt->screen.focus[f->rt->screen.depth - 1u] = 3;
+    cmd.action = RVN_ACT_MENU_CONFIRM; cmd.edge = RVN_EDGE_PRESS; cmd.seat = 0;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    cmd.seat = 1;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    f->rt->screen.focus[f->rt->screen.depth - 1u] = 0;
+    cmd.action = RVN_ACT_MENU_CONFIRM;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    cmd.action = RVN_ACT_CAST;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    CHECK(f->actors[0].hp == hp);
+    CHECK(rvn_screen_push(&f->rt->screen, RVN_SCREEN_MP_LOBBY) == 0);
+    f->rt->screen.focus[f->rt->screen.depth - 1u] = 3;
+    cmd.action = RVN_ACT_MENU_CONFIRM; cmd.edge = RVN_EDGE_PRESS; cmd.seat = 0;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    cmd.seat = 1;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    f->rt->screen.focus[f->rt->screen.depth - 1u] = 0;
+    cmd.action = RVN_ACT_MENU_CONFIRM;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    cmd.action = RVN_ACT_CAST;
+    f->rt->seat_spell_cooldown[1] = 0;
+    CHECK(rvn_app_runtime_handle_cmd(f->rt, &cmd, f->actors, 1, &f->nav, NULL) == 1);
+    CHECK(f->actors[0].hp < hp);
+    rvn_app_runtime_destroy(f->rt); f->rt = NULL;
+    reset_actors(f);
+
+    const char *owner = getenv("RVN_OWNER_DIR");
+    if (owner && *owner) {
+        char path[4096];
+        const int n = snprintf(path, sizeof path, "%s/Modules/Deathmatch1.rvm", owner);
+        CHECK(n > 0 && (size_t)n < sizeof path);
+        const struct rvn_app_live_cfg retail = { .versus_on = 1, .coop_seats = 2, .mp_module_path = path };
+        f->rt = rvn_app_runtime_create(&retail, WIDTH, HEIGHT);
+        CHECK(f->rt && rvn_app_runtime_init_world(f->rt, NULL, &f->walkmap, NULL, &chars,
+                                                  &f->nav, 0, NULL, 0) == 0);
+        CHECK(f->rt->mp_active == 1 && strcmp(f->rt->mp.mod.display_name, "Stairway of Death") == 0);
+        CHECK(f->rt->mp.chars[0].chr_source_hash != 0 && f->rt->mp.chars[1].chr_source_hash != 0);
+        rvn_app_runtime_destroy(f->rt); f->rt = NULL;
+    }
+    return 0;
+}
+
 static int check_retail_sav(void)
 {
     const struct rvn_app_live_cfg cfg = {0};
@@ -1362,6 +1540,52 @@ static int check_retail_sav(void)
     CHECK(rvn_script_vm_get_var(&campaign.vm, "rvn_test_sav_var", &value) && value == 999);
     CHECK(rvn_app_runtime_import_retail_sav(rt, path) == 0);
     CHECK(rvn_script_vm_get_var(&campaign.vm, "rvn_test_sav_var", &value) && value == 42);
+    {
+        struct rvn_combatant actor = {0};
+        struct rvn_nav_actor nav = {0};
+        char chr_path[sizeof temp_root + sizeof "/retail.chr"];
+        snprintf(chr_path, sizeof chr_path, "%s/retail.chr", temp_root);
+        nav.level = 4; nav.walker.x = 120; nav.walker.y = 240; nav.walker.z = 16;
+        actor.hp = 77; actor.mana = 22; actor.stamina = 33;
+        campaign.sheet.level = 4; campaign.sheet.stats[0] = 24;
+        CHECK(rvn_app_runtime_export_retail_sav_live(rt, &actor, 1, &nav, path) == 0);
+        nav.level = 9;
+        CHECK(rvn_app_runtime_export_retail_chr_live(rt, &actor, 1, &nav, chr_path) == 0);
+        memset(&actor, 0, sizeof actor); memset(&nav, 0, sizeof nav);
+        campaign.sheet.level = 1; campaign.sheet.stats[0] = 1;
+        CHECK(rvn_script_vm_set_var(&campaign.vm, "rvn_test_sav_var", 999) == RVN_SCRIPT_OK);
+        CHECK(rvn_app_runtime_import_retail_sav_live(rt, NULL, NULL, NULL, &actor, 1, &nav, path) == 0);
+        CHECK(nav.level == 4 && nav.walker.x == 120 && nav.walker.y == 240 && nav.walker.z == 16);
+        CHECK(actor.hp == 77 && actor.mana == 22 && actor.stamina == 33);
+        CHECK(campaign.sheet.level == 4 && campaign.sheet.stats[0] == 24);
+        CHECK(rvn_script_vm_get_var(&campaign.vm, "rvn_test_sav_var", &value) && value == 42);
+        {
+            struct rvn_walkmap walk;
+            const uint8_t cell = 1;
+            rvn_walkmap_init(&walk);
+            CHECK(rvn_script_vm_set_var(&campaign.vm, "rvn_test_sav_var", 999) == RVN_SCRIPT_OK);
+            CHECK(rvn_app_runtime_import_retail_sav_live(rt, NULL, &walk, NULL,
+                                                         &actor, 1, &nav, path) == -1);
+            CHECK(rvn_script_vm_get_var(&campaign.vm, "rvn_test_sav_var", &value) && value == 999);
+            CHECK(rvn_walkmap_stamp_grid(&walk, 160, 240, -1, 0, 0, 0,
+                                         &cell, 1, 1) == RVN_WALK_OK);
+            CHECK(rvn_app_runtime_import_retail_sav_live(rt, NULL, &walk, NULL,
+                                                         &actor, 1, &nav, path) == 0);
+            int16_t height = rvn_walkmap_sample(&walk, nav.walker.x, nav.walker.y);
+            CHECK(height != RVN_WALK_VOID && height != RVN_WALK_BLOCKED);
+            CHECK(campaign.hero.x == nav.walker.x && campaign.hero.y == nav.walker.y &&
+                  campaign.hero.z == nav.walker.z);
+            rt->live_walkmap = NULL;
+            rvn_walkmap_free(&walk);
+        }
+        memset(&actor, 0, sizeof actor); campaign.sheet.level = 1; campaign.sheet.stats[0] = 1;
+        CHECK(rvn_app_runtime_import_retail_chr_live(rt, &actor, 1, &nav, chr_path) == 0);
+        CHECK(actor.hp == 77 && actor.mana == 22 && actor.stamina == 33);
+        CHECK(campaign.sheet.level == 4 && campaign.sheet.stats[0] == 24);
+        CHECK(campaign.level_id == 4 && campaign.hero.x == nav.walker.x &&
+              campaign.hero.y == nav.walker.y && campaign.hero.z == nav.walker.z);
+        CHECK(unlink(chr_path) == 0);
+    }
     CHECK(unlink(path) == 0);
     rt->campaign = NULL;
     rvn_campaign_free(&campaign);
@@ -1381,7 +1605,7 @@ static int run_gate(void)
                  check_coop_formation_goals(f) || check_coop_attack(f) || check_vanilla(f) ||
                  check_menu_endless_toggle(f) || check_intro_movie(f) || check_endless(f) ||
                  check_hardcore_death(f) || check_hardcore_death_retry(f) ||
-                 check_endless_coop_combat(f);
+                 check_endless_coop_combat(f) || check_local_versus(f);
         rvn_app_runtime_destroy(f->rt);
         if (nftw(temp_root, remove_entry, 16, FTW_DEPTH | FTW_PHYS) != 0) {
             perror("nftw runtime temp root");

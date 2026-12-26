@@ -44,6 +44,70 @@ static void init_synth_campaign(struct rvn_vfs *vfs, struct rvn_campaign *c)
     c->inv.gold = 75;
 }
 
+static void fresh_possessions_gate(void)
+{
+    struct rvn_campaign *src = calloc(1, sizeof *src);
+    struct rvn_campaign *dst = calloc(1, sizeof *dst);
+    struct rvn_sav sav, parsed_sav;
+    struct rvn_chr chr, parsed_chr;
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    CHECK(src != NULL && dst != NULL);
+    rvn_campaign_init(src, "SynthMod", 1);
+    rvn_campaign_init(dst, "SynthMod", 1);
+    src->items.items = calloc(2, sizeof *src->items.items);
+    dst->items.items = calloc(2, sizeof *dst->items.items);
+    CHECK(src->items.items != NULL && dst->items.items != NULL);
+    src->items.count = src->items.cap = 2;
+    dst->items.count = dst->items.cap = 2;
+    src->items.items[0].type_id = dst->items.items[0].type_id = 42u;
+    src->items.items[0].item_class = dst->items.items[0].item_class = RVN_ITEM_POTION;
+    src->items.items[0].stack_limit = dst->items.items[0].stack_limit = 10;
+    src->items.items[1] = (struct rvn_item_def){ .type_id = 43u, .item_class = RVN_ITEM_ARMOR,
+                                                .eq_slot = 0, .protection = 17, .stack_limit = 1 };
+    dst->items.items[1] = src->items.items[1];
+    src->inv.equipped[0] = (struct rvn_item_stack){ .type_id = 43u, .count = 1 };
+    src->inv.equipped_valid[0] = 1;
+    rvn_inv_sync_equipment(&src->inv, &src->items, &src->hero);
+    src->inv.gold = 345u;
+    CHECK(rvn_inv_add(&src->inv, &src->items, 42u, 2u) == 0);
+    snprintf(src->hero.name, sizeof src->hero.name, "%s", "Bayne");
+    src->hero.char_idx = -1; src->hero.hp = 77;
+    rvn_sav_init(&sav); rvn_sav_init(&parsed_sav);
+    src->retail_sav_template.version = RVN_SAVE_VERSION;
+    CHECK(rvn_sav_build_default_player_tail(&src->retail_sav_template, "Locke", 0, 0, 0, 0, 0) == RVN_SAVE_OK);
+    src->has_retail_sav_template = 1;
+    CHECK(rvn_chr_build_default(&src->retail_chr_template, "Locke", 0x83u) == RVN_SAVE_OK);
+    src->has_retail_chr_template = 1;
+    CHECK(rvn_campaign_export_sav(src, &sav) == RVN_CAMPAIGN_OK);
+    CHECK(rvn_sav_write(&sav, &bytes, &len) == RVN_SAVE_OK);
+    CHECK(rvn_sav_parse(bytes, len, &parsed_sav) == RVN_SAVE_OK);
+    struct rvn_sav_player_info info;
+    CHECK(rvn_sav_inspect_player(&parsed_sav, &info) && info.hdr_u16[2] == 0x0081u);
+    dst->hero.state = RVN_COMBAT_DEAD;
+    CHECK(rvn_campaign_import_sav(dst, &parsed_sav) == RVN_CAMPAIGN_OK);
+    CHECK(dst->hero.hp > 0 && dst->hero.state == RVN_COMBAT_IDLE);
+    CHECK(dst->inv.gold == 345u && dst->inv.bag_count == 1 &&
+          dst->inv.bag[0].type_id == 42u && dst->inv.bag[0].count == 2u);
+    CHECK(dst->inv.equipped_valid[0] && dst->inv.equipped[0].type_id == 43u &&
+          dst->hero.armor_prot == src->hero.armor_prot);
+    free(bytes); bytes = NULL;
+    rvn_sav_free(&sav); rvn_sav_free(&parsed_sav);
+    rvn_chr_init(&chr); rvn_chr_init(&parsed_chr);
+    CHECK(rvn_campaign_export_chr(src, &chr) == RVN_CAMPAIGN_OK);
+    CHECK(rvn_chr_write(&chr, &bytes, &len) == RVN_SAVE_OK);
+    CHECK(rvn_chr_parse(bytes, len, &parsed_chr) == RVN_SAVE_OK);
+    CHECK(parsed_chr.hdr_u16[2] == 0x0081u);
+    CHECK(rvn_campaign_import_chr(dst, &parsed_chr) == RVN_CAMPAIGN_OK);
+    CHECK(dst->inv.gold == 345u && dst->inv.bag_count == 1 &&
+          dst->inv.bag[0].type_id == 42u && dst->inv.bag[0].count == 2u);
+    CHECK(dst->inv.equipped_valid[0] && dst->inv.equipped[0].type_id == 43u &&
+          dst->hero.armor_prot == src->hero.armor_prot);
+    free(bytes); rvn_chr_free(&chr); rvn_chr_free(&parsed_chr);
+    rvn_campaign_free(src); rvn_campaign_free(dst);
+    free(src); free(dst);
+}
+
 static void synthetic_gate(void)
 {
     char dir[256], qpath[320], spath[320], bpath[320];
@@ -110,23 +174,167 @@ static void synthetic_gate(void)
     cleanup_tmp(dir, qpath, spath, bpath);
 }
 
+static void test_campaign_progress_and_retail_roundtrip(void)
+{
+    char dir[256], path[320];
+    struct rvn_vfs vfs;
+    struct rvn_campaign a, b;
+    struct rvn_persist_snapshot snap = {0}, decoded = {0};
+    struct rvn_sav sav, parsed;
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    int32_t value = 0;
+    make_tmp_dir(dir);
+    snprintf(path, sizeof path, "%s/progress.s", dir);
+    write_text_file(path, "CUBE 10, 0, 0, 20, 20, 20\nBEGIN\n"
+        "Player . POS 120, 240, 16, 4\nPlayer . STAT LEVEL = 4\n"
+        "Player . STAT HEALTH = 77\nPlayer . STAT MANA = 22\n"
+        "Player . STAT ATTACKLEVEL = 5\nSET QUEST_A = 7\nEND\n");
+    rvn_vfs_init(&vfs);
+    CHECK(rvn_vfs_mount_dir(&vfs, dir) == RVN_VFS_OK);
+    init_synth_campaign(&vfs, &a);
+    for (int i = 0; i < 10; ++i)
+        CHECK(rvn_campaign_step(&a, 1, 0, 0) == RVN_CAMPAIGN_OK);
+    for (int i = 0; i < 6; ++i)
+        CHECK(rvn_campaign_step(&a, 0, 0, 0) == RVN_CAMPAIGN_OK);
+    CHECK(a.level_id == 4 && a.hero.x == 120 && a.hero.y == 240 && a.hero.z == 16);
+    CHECK(a.sheet.level == 4 && a.hero.hp == 77 && a.hero.mana == 22 && a.attack_level == 5);
+    CHECK(rvn_script_vm_get_var(&a.vm, "QUEST_A", &value) && value == 7);
+    a.sheet.stat_points = 3; a.sheet.skill_points = 8;
+    a.sheet.poison_ticks = 15; a.hero.poison_ticks = 9;
+    CHECK(rvn_campaign_to_snapshot(&a, &snap) == RVN_CAMPAIGN_OK);
+    CHECK(rvn_persist_snapshot_encode(&snap, &bytes, &len) == RVN_PERSIST_OK);
+    CHECK(rvn_persist_snapshot_decode(bytes, len, &decoded) == RVN_PERSIST_OK);
+    free(bytes); bytes = NULL;
+    init_synth_campaign(&vfs, &b);
+    CHECK(rvn_campaign_from_snapshot(&b, &decoded) == RVN_CAMPAIGN_OK);
+    CHECK(b.sheet.stat_points == 3 && b.sheet.skill_points == 8 && b.sheet.poison_ticks == 15);
+    CHECK(b.hero.poison_ticks == 9 && b.hero.level == 4 && b.sheet.next_level_xp > 0);
+    rvn_campaign_free(&b);
+    rvn_sav_init(&sav); rvn_sav_init(&parsed);
+    CHECK(rvn_campaign_export_sav(&a, &sav) == RVN_CAMPAIGN_OK);
+    CHECK(rvn_sav_write(&sav, &bytes, &len) == RVN_SAVE_OK);
+    CHECK(rvn_sav_parse(bytes, len, &parsed) == RVN_SAVE_OK);
+    init_synth_campaign(&vfs, &b);
+    CHECK(rvn_campaign_import_sav(&b, &parsed) == RVN_CAMPAIGN_OK);
+    CHECK(rvn_script_vm_get_var(&b.vm, "QUEST_A", &value) && value == 7);
+    CHECK(b.level_id == 4 && b.hero.x == 120 && b.hero.y == 240 && b.hero.z == 16);
+    CHECK(b.sheet.level == 4 && b.attack_level == 5 && b.hero.hp == 77 && b.hero.mana == 22);
+    free(bytes); rvn_sav_free(&sav); rvn_sav_free(&parsed);
+    rvn_persist_snapshot_free(&snap); rvn_persist_snapshot_free(&decoded);
+    rvn_campaign_free(&a); rvn_campaign_free(&b); rvn_vfs_destroy(&vfs);
+    cleanup_tmp(dir, path, NULL, NULL);
+}
+
 static void owner_gate(const char *root)
 {
     struct rvn_vfs mod_vfs, res_vfs, img_vfs;
-    struct rvn_campaign a, b, b2;
+    struct rvn_campaign *a = calloc(1, sizeof *a);
+    struct rvn_campaign *b = calloc(1, sizeof *b);
+    struct rvn_campaign *b2 = calloc(1, sizeof *b2);
     struct rvn_campaign_audit audit;
     struct rvn_persist_snapshot snap = {0}, snap2 = {0};
     char dir[256], spath[320], bpath[320];
 
+    CHECK(a != NULL);
+    CHECK(b != NULL);
+    CHECK(b2 != NULL);
     rvn_vfs_init(&mod_vfs);
     rvn_vfs_init(&res_vfs);
     rvn_vfs_init(&img_vfs);
     CHECK(rvn_vfs_mount_zip_under(&mod_vfs, root, "Modules/Ahkuilon.rvm") == RVN_VFS_OK);
     CHECK(rvn_vfs_mount_zip_under(&res_vfs, root, "resources.rvr") == RVN_VFS_OK);
     CHECK(rvn_vfs_mount_zip_under(&img_vfs, root, "imagery.rvi") == RVN_VFS_OK);
-    rvn_campaign_init(&a, "Ahkuilon", 0xBEEFu);
-    CHECK(rvn_campaign_load_vfs(&a, &mod_vfs, &res_vfs, &img_vfs, "newgame.sav") == RVN_CAMPAIGN_OK);
-    CHECK(rvn_campaign_audit_content(&a, &audit) == RVN_CAMPAIGN_OK);
+    rvn_campaign_init(a, "Ahkuilon", 0xBEEFu);
+    CHECK(rvn_campaign_load_vfs(a, &mod_vfs, &res_vfs, &img_vfs, "newgame.sav") == RVN_CAMPAIGN_OK);
+    CHECK(strcmp(a->hero.name, "Locke") == 0);
+    {
+        struct rvn_chr exported;
+        rvn_chr_init(&exported);
+        CHECK(rvn_campaign_export_chr(a, &exported) == RVN_CAMPAIGN_OK);
+        rvn_chr_free(&exported);
+    }
+    {
+        struct rvn_campaign *src = calloc(1, sizeof *src);
+        struct rvn_campaign *dst = calloc(1, sizeof *dst);
+        struct rvn_sav exported, parsed;
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        int32_t value = 0;
+        CHECK(src != NULL);
+        CHECK(dst != NULL);
+        rvn_campaign_init(src, "Ahkuilon", 1);
+        rvn_campaign_init(dst, "Ahkuilon", 1);
+        CHECK(rvn_campaign_load_vfs(src, &mod_vfs, &res_vfs, &img_vfs, "newgame.sav") == RVN_CAMPAIGN_OK);
+        CHECK(rvn_campaign_load_vfs(dst, &mod_vfs, &res_vfs, &img_vfs, NULL) == RVN_CAMPAIGN_OK);
+        size_t item_index = 0;
+        while (item_index < src->items.count && src->items.items[item_index].stack_limit < 2)
+            ++item_index;
+        CHECK(item_index < src->items.count);
+        uint32_t item_type = src->items.items[item_index].type_id;
+        snprintf(src->hero.name, sizeof src->hero.name, "%s", "Kaelen");
+        rvn_inv_init(&src->inv, 345u);
+        CHECK(rvn_inv_add(&src->inv, &src->items, item_type, 2u) == 0);
+        CHECK(rvn_script_vm_set_var(&src->vm, "MISTSTATE", 6) == RVN_SCRIPT_OK);
+        src->level_id = 5; src->hero.x = 2222; src->hero.y = 3333; src->hero.z = 44;
+        src->sheet.level = 7; src->sheet.xp = 12345; src->attack_level = 6;
+        src->sheet.stats[0] = 24; src->sheet.skills[0] = 55;
+        src->hero.hp = 190; src->hero.mana = 85; src->hero.stamina = 92;
+        rvn_sav_init(&exported); rvn_sav_init(&parsed);
+        CHECK(rvn_campaign_export_sav(src, &exported) == RVN_CAMPAIGN_OK);
+        CHECK(rvn_sav_write(&exported, &bytes, &len) == RVN_SAVE_OK);
+        CHECK(rvn_sav_parse(bytes, len, &parsed) == RVN_SAVE_OK);
+        CHECK(rvn_campaign_import_sav(dst, &parsed) == RVN_CAMPAIGN_OK);
+        CHECK(rvn_script_vm_get_var(&dst->vm, "MISTSTATE", &value) && value == 6);
+        CHECK(dst->level_id == 5 && dst->hero.x == 2222 && dst->hero.y == 3333 && dst->hero.z == 44);
+        CHECK(dst->sheet.level == 7 && dst->sheet.xp == 12345 && dst->attack_level == 6);
+        CHECK(dst->sheet.stats[0] == 24 && dst->sheet.skills[0] == 55);
+        CHECK(dst->hero.hp == 190 && dst->hero.mana == 85 && dst->hero.stamina == 92);
+        CHECK(strcmp(dst->hero.name, "Kaelen") == 0 && dst->inv.gold == 345u);
+        CHECK(dst->inv.bag_count >= 1 && dst->inv.bag[0].type_id == item_type &&
+              dst->inv.bag[0].count == 2u);
+        free(bytes); bytes = NULL; rvn_sav_free(&exported); rvn_sav_free(&parsed);
+        rvn_inv_init(&src->inv, 0);
+        CHECK(rvn_campaign_export_sav(src, &exported) == RVN_CAMPAIGN_OK);
+        CHECK(exported.tail_len == 996u + strlen("Kaelen"));
+        CHECK(rvn_sav_write(&exported, &bytes, &len) == RVN_SAVE_OK);
+        CHECK(rvn_sav_parse(bytes, len, &parsed) == RVN_SAVE_OK);
+        CHECK(rvn_campaign_import_sav(dst, &parsed) == RVN_CAMPAIGN_OK);
+        CHECK(dst->inv.gold == 0 && dst->inv.bag_count == 0);
+        free(bytes); rvn_sav_free(&exported); rvn_sav_free(&parsed);
+        rvn_campaign_free(src); rvn_campaign_free(dst);
+        free(src); free(dst);
+    }
+    {
+        struct rvn_vfs deathmatch;
+        struct rvn_campaign *src = calloc(1, sizeof *src);
+        struct rvn_campaign *dst = calloc(1, sizeof *dst);
+        struct rvn_chr original, exported, parsed;
+        uint8_t *bytes = NULL, *written = NULL;
+        size_t len = 0, written_len = 0;
+        CHECK(src != NULL);
+        CHECK(dst != NULL);
+        rvn_vfs_init(&deathmatch);
+        CHECK(rvn_vfs_mount_zip_under(&deathmatch, root, "Modules/Deathmatch1.rvm") == RVN_VFS_OK);
+        CHECK(rvn_vfs_read(&deathmatch, "Burke.chr", RVN_SAVE_MAX_BYTES, &bytes, &len) == RVN_VFS_OK);
+        rvn_chr_init(&original); rvn_chr_init(&exported); rvn_chr_init(&parsed);
+        CHECK(rvn_chr_parse(bytes, len, &original) == RVN_SAVE_OK);
+        rvn_campaign_init(src, "Deathmatch1", 1); rvn_campaign_init(dst, "Deathmatch1", 1);
+        CHECK(rvn_campaign_import_chr(src, &original) == RVN_CAMPAIGN_OK);
+        snprintf(src->hero.name, sizeof src->hero.name, "%s", "Regression Hero");
+        src->sheet.level = 7; src->sheet.stats[0] = 24;
+        CHECK(rvn_campaign_export_chr(src, &exported) == RVN_CAMPAIGN_OK);
+        CHECK(exported.tail_len == original.tail_len);
+        CHECK(rvn_chr_write(&exported, &written, &written_len) == RVN_SAVE_OK);
+        CHECK(rvn_chr_parse(written, written_len, &parsed) == RVN_SAVE_OK);
+        CHECK(parsed.tail_len == original.tail_len);
+        CHECK(rvn_campaign_import_chr(dst, &parsed) == RVN_CAMPAIGN_OK);
+        CHECK(strcmp(dst->hero.name, "Regression Hero") == 0 && dst->sheet.level == 7 && dst->sheet.stats[0] == 24);
+        free(bytes); free(written); rvn_chr_free(&original); rvn_chr_free(&exported); rvn_chr_free(&parsed);
+        rvn_campaign_free(src); rvn_campaign_free(dst);
+        free(src); free(dst); rvn_vfs_destroy(&deathmatch);
+    }
+    CHECK(rvn_campaign_audit_content(a, &audit) == RVN_CAMPAIGN_OK);
     CHECK(audit.script_doc_count == 11 && audit.sav_var_count == 79);
     CHECK(audit.cube_triggers > 0 && audit.dialog_triggers > 0 && audit.use_triggers > 0 &&
           audit.activate_triggers > 0 && audit.always_triggers > 0);
@@ -135,8 +343,8 @@ static void owner_gate(const char *root)
     CHECK(audit.area_scripts_matched >= 30 && audit.area_scripts_missing == 0 && audit.missing_count == 0);
 
     const struct rvn_script_trigger *t = NULL;
-    for (size_t i = 0; i < a.scripts.trigger_count; ++i) {
-        const struct rvn_script_trigger *candidate = &a.scripts.triggers[i];
+    for (size_t i = 0; i < a->scripts.trigger_count; ++i) {
+        const struct rvn_script_trigger *candidate = &a->scripts.triggers[i];
         if (candidate->kind == RVN_SCRIPT_TRIG_CUBE && candidate->has_bounds &&
             candidate->min_x > INT32_MIN + 4) {
             t = candidate;
@@ -147,45 +355,48 @@ static void owner_gate(const char *root)
     int32_t sx = t->min_x - 4;
     int32_t sy = (int32_t)(((int64_t)t->min_y + t->max_y) / 2);
     int32_t sz = (int32_t)(((int64_t)t->min_z + t->max_z) / 2);
-    rvn_campaign_init(&b, "Ahkuilon", 0xBEEFu);
-    CHECK(rvn_campaign_load_vfs(&b, &mod_vfs, &res_vfs, &img_vfs, "newgame.sav") == RVN_CAMPAIGN_OK);
-    a.hero.x = b.hero.x = sx;
-    a.hero.y = b.hero.y = sy;
-    a.hero.z = b.hero.z = sz;
-    a.active_cube_valid = b.active_cube_valid = 0;
+    rvn_campaign_init(b, "Ahkuilon", 0xBEEFu);
+    CHECK(rvn_campaign_load_vfs(b, &mod_vfs, &res_vfs, &img_vfs, "newgame.sav") == RVN_CAMPAIGN_OK);
+    a->hero.x = b->hero.x = sx;
+    a->hero.y = b->hero.y = sy;
+    a->hero.z = b->hero.z = sz;
+    a->active_cube_valid = b->active_cube_valid = 0;
     for (int i = 0; i < 32; ++i) {
-        CHECK(rvn_campaign_step(&a, 1, 0, 0) == RVN_CAMPAIGN_OK);
-        CHECK(rvn_campaign_step(&b, 1, 0, 0) == RVN_CAMPAIGN_OK);
+        CHECK(rvn_campaign_step(a, 1, 0, 0) == RVN_CAMPAIGN_OK);
+        CHECK(rvn_campaign_step(b, 1, 0, 0) == RVN_CAMPAIGN_OK);
     }
-    for (int i = 0; i < 48 && a.vm.state != RVN_SCRIPT_VM_IDLE && a.vm.state != RVN_SCRIPT_VM_DONE; ++i) {
-        if (a.vm.state == RVN_SCRIPT_VM_WAIT_RESPONSE) {
-            CHECK(rvn_campaign_choose(&a, 0) == RVN_CAMPAIGN_OK);
-            CHECK(rvn_campaign_choose(&b, 0) == RVN_CAMPAIGN_OK);
+    for (int i = 0; i < 48 && a->vm.state != RVN_SCRIPT_VM_IDLE && a->vm.state != RVN_SCRIPT_VM_DONE; ++i) {
+        if (a->vm.state == RVN_SCRIPT_VM_WAIT_RESPONSE) {
+            CHECK(rvn_campaign_choose(a, 0) == RVN_CAMPAIGN_OK);
+            CHECK(rvn_campaign_choose(b, 0) == RVN_CAMPAIGN_OK);
         }
-        CHECK(rvn_campaign_step(&a, 0, 0, 0) == RVN_CAMPAIGN_OK);
-        CHECK(rvn_campaign_step(&b, 0, 0, 0) == RVN_CAMPAIGN_OK);
+        CHECK(rvn_campaign_step(a, 0, 0, 0) == RVN_CAMPAIGN_OK);
+        CHECK(rvn_campaign_step(b, 0, 0, 0) == RVN_CAMPAIGN_OK);
     }
-    CHECK(a.vm.state == RVN_SCRIPT_VM_IDLE || a.vm.state == RVN_SCRIPT_VM_DONE);
+    CHECK(a->vm.state == RVN_SCRIPT_VM_IDLE || a->vm.state == RVN_SCRIPT_VM_DONE);
 
     make_tmp_dir(dir);
     snprintf(spath, sizeof spath, "%s/ahkuilon.rvns", dir);
     snprintf(bpath, sizeof bpath, "%s/ahkuilon.rvns.bak", dir);
-    CHECK(rvn_campaign_to_snapshot(&b, &snap) == RVN_CAMPAIGN_OK);
+    CHECK(rvn_campaign_to_snapshot(b, &snap) == RVN_CAMPAIGN_OK);
     CHECK(rvn_persist_snapshot_save_file(spath, &snap) == RVN_PERSIST_OK);
-    rvn_campaign_free(&b);
+    rvn_campaign_free(b);
+    free(b);
     rvn_persist_snapshot_free(&snap);
-    rvn_campaign_init(&b2, "Ahkuilon", 0xBEEFu);
-    CHECK(rvn_campaign_load_vfs(&b2, &mod_vfs, &res_vfs, &img_vfs, "newgame.sav") == RVN_CAMPAIGN_OK);
+    rvn_campaign_init(b2, "Ahkuilon", 0xBEEFu);
+    CHECK(rvn_campaign_load_vfs(b2, &mod_vfs, &res_vfs, &img_vfs, "newgame.sav") == RVN_CAMPAIGN_OK);
     CHECK(rvn_persist_snapshot_load_file(spath, &snap2) == RVN_PERSIST_OK);
-    CHECK(rvn_campaign_from_snapshot(&b2, &snap2) == RVN_CAMPAIGN_OK);
-    CHECK(rvn_campaign_digest(&b2) == rvn_campaign_digest(&a));
+    CHECK(rvn_campaign_from_snapshot(b2, &snap2) == RVN_CAMPAIGN_OK);
+    CHECK(rvn_campaign_digest(b2) == rvn_campaign_digest(a));
     for (int i = 0; i < 16; ++i) {
-        CHECK(rvn_campaign_step(&a, 1, 0, 0) == RVN_CAMPAIGN_OK);
-        CHECK(rvn_campaign_step(&b2, 1, 0, 0) == RVN_CAMPAIGN_OK);
+        CHECK(rvn_campaign_step(a, 1, 0, 0) == RVN_CAMPAIGN_OK);
+        CHECK(rvn_campaign_step(b2, 1, 0, 0) == RVN_CAMPAIGN_OK);
     }
-    CHECK(rvn_campaign_digest(&a) == rvn_campaign_digest(&b2));
-    rvn_campaign_free(&a);
-    rvn_campaign_free(&b2);
+    CHECK(rvn_campaign_digest(a) == rvn_campaign_digest(b2));
+    rvn_campaign_free(a);
+    free(a);
+    rvn_campaign_free(b2);
+    free(b2);
     rvn_persist_snapshot_free(&snap2);
     rvn_vfs_destroy(&img_vfs);
     rvn_vfs_destroy(&res_vfs);
@@ -261,6 +472,8 @@ static void test_dialog_and_always_arena(void)
 int main(int argc, char **argv)
 {
     synthetic_gate();
+    fresh_possessions_gate();
+    test_campaign_progress_and_retail_roundtrip();
     test_dialog_and_always_arena();
     const char *owner = getenv("RVN_OWNER_DIR");
     if ((owner == NULL || *owner == '\0') && argc > 1)

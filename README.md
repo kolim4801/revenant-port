@@ -1,4 +1,4 @@
-# revenantport v1.0.0 (Stable)
+# revenantport v1.0.1 (Stable)
 
 revenantport is a clean-room native 64-bit reimplementation of **Revenant**
 (1999) for Linux x86_64 and ARM64, written in pure C11 with SDL2. It bundles
@@ -14,7 +14,8 @@ revenantport is a clean-room native 64-bit reimplementation of **Revenant**
 - Full story and quest scripting parity across the Keep, Ogrok Arena, Spider
   Island, and Final Sanctuary.
 - 3D Z-buffer occlusion, area-accurate 1999 lighting, and smooth 360° steering.
-- Four-hero local co-op on a shared screen. Opt-in Endless Mode uses
+- Four-hero local co-op and local shared-screen versus mode (`--versus` /
+  `--mp-module`). Opt-in Endless Mode uses
   `--endless` and supports difficulty scaling through `--players 8`.
 - Reported stable release validation passed 52/52 CTest cases with synthetic
   and retail data.

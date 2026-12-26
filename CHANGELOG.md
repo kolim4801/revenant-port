@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.0.1 (2026-12-26)
+
+- Added retail `.sav` and `.chr` mid-campaign import/export, parsing and rewriting
+  embedded player names, levels, coordinates, facing, stats, skills, gold and
+  item records while preserving retail binary tails verbatim. Added `newgame.sav`
+  template capture and `--import-sav`, `--export-sav`, `--import-chr`, and
+  `--export-chr` flags.
+- Hardened MAP record editing: reject destructive deletion or duplication of
+  read-only v1, non-editable, tombstone, trailed, or trailer-owned child records;
+  preserve full extra entity body payloads and header fields when duplicating
+  editable records.
+- Handle cross-level `POS`, `STAT` (`HEALTH`/`MANA`/`STAMINA`/`LEVEL`), and `INV`
+  VM events. Preserve unspent stat and skill points and poison timers across
+  snapshot save/load; fix hero name self-aliasing in `rvn_combatant_init` and
+  resynchronize live combatant stats, equipment bonuses, and visuals after load.
+- Added strictly local shared-screen versus mode with a leash and zero networking:
+  `MP_LOBBY` Co-op, Versus, and Duel/PK rulesets, PvP melee and spell targeting,
+  K/D HUD counters, corpse gold drops and looting, automatic respawn, and retail
+  Deathmatch `.rvm`/`.chr` roster loading (`--versus`, `--mp-module`).
+- Reported verification: 52/52 CTest gates passed on x86_64 Release, x86_64
+  ASan+UBSan, and ARM64 musl/QEMU under the VIM1S cgroup profile, with matching
+  cross-architecture determinism digests and retail data checks.
+
 ## v1.0.0 (2026-12-26) — Stable Release
 
 - Batch A1–A20 restored retail poison and daylight rules, crossbow equipment

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "core/core.h"
+#include "fmt/save.h"
 #include "sim/catalog.h"
 #include "sim/combat.h"
 #include "sim/item.h"
@@ -78,11 +79,22 @@ struct rvn_campaign {
     uint32_t always_trig_idx[RVN_CAMPAIGN_MAX_ALWAYS];
     uint32_t always_count;
     int always_doc_index;
+    struct rvn_sav retail_sav_template;
+    uint8_t has_retail_sav_template;
+    struct rvn_chr retail_chr_template;
+    uint8_t has_retail_chr_template;
+    uint8_t retail_items_source; /* 0 = none, 1 = SAV, 2 = CHR */
 };
 
 const char *rvn_campaign_strerror(enum rvn_campaign_err err);
 void rvn_campaign_init(struct rvn_campaign *c, const char *module_name, uint64_t seed);
 void rvn_campaign_free(struct rvn_campaign *c);
+enum rvn_campaign_err rvn_campaign_capture_sav_template(struct rvn_campaign *c,
+                                                        const struct rvn_sav *sav);
+enum rvn_campaign_err rvn_campaign_import_sav(struct rvn_campaign *c, const struct rvn_sav *sav);
+enum rvn_campaign_err rvn_campaign_export_sav(const struct rvn_campaign *c, struct rvn_sav *out);
+enum rvn_campaign_err rvn_campaign_import_chr(struct rvn_campaign *c, const struct rvn_chr *chr);
+enum rvn_campaign_err rvn_campaign_export_chr(const struct rvn_campaign *c, struct rvn_chr *out);
 enum rvn_campaign_err rvn_campaign_load_vfs(struct rvn_campaign *c, struct rvn_vfs *module_vfs,
                                            struct rvn_vfs *res_vfs_opt, struct rvn_vfs *imagery_vfs_opt,
                                            const char *sav_path_opt);

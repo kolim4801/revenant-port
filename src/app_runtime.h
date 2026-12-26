@@ -97,6 +97,8 @@ struct rvn_app_live_cfg {
     const char *save_dir;
     const char *movie_path;
     uint32_t tick_rate_hz;
+    int versus_on; /* 0 off, 1 local PK all, 2 selectable PK */
+    const char *mp_module_path;
 };
 
 struct rvn_app_runtime {
@@ -108,6 +110,29 @@ struct rvn_app_runtime {
     struct rvn_coop_world coop;
     struct rvn_combatant coop_combatants[RVN_ENDLESS_MAX_SEATS];
     int coop_active;
+    struct rvn_mp_session mp;
+    struct rvn_chr mp_chr_templates[RVN_MP_SEATS];
+    uint8_t mp_chr_template_valid[RVN_MP_SEATS];
+    int mp_active;
+    uint8_t versus_pking;
+    uint8_t versus_p1_sync_pending;
+    uint8_t versus_p1_preserve_effects;
+    uint8_t versus_p1_name_sync_pending;
+    uint8_t versus_p1_nav_sync_pending;
+    uint8_t p1_coop_revive_pending;
+    struct rvn_combatant pre_versus_seats[RVN_MP_SEATS];
+    uint8_t has_pre_versus_p1;
+    uint8_t has_pre_versus_coop;
+    uint8_t p1_coop_restore_pending;
+    uint32_t seat_kills[RVN_MP_SEATS], seat_deaths[RVN_MP_SEATS];
+    uint32_t seat_respawn_ticks[RVN_MP_SEATS];
+    uint8_t seat_pvp_ko_mask;
+    struct rvn_combat_rules last_combat_rules;
+    uint8_t has_last_combat_rules;
+    const struct rvn_walkmap *live_walkmap; /* Borrowed alongside char_catalog. */
+    int require_module_level;
+    struct rvn_nav_actor live_spawn_nav;
+    uint8_t has_live_spawn;
     int32_t seat_move_x[RVN_ENDLESS_MAX_SEATS];
     int32_t seat_move_y[RVN_ENDLESS_MAX_SEATS];
 
@@ -266,6 +291,28 @@ int rvn_app_runtime_quick_save(struct rvn_app_runtime *rt,
 /* Restore a quick save atomically. Active Abyssal floors require world and walkmap targets. */
 int rvn_app_runtime_export_retail_sav(const struct rvn_app_runtime *rt, const char *path);
 int rvn_app_runtime_import_retail_sav(struct rvn_app_runtime *rt, const char *path);
+int rvn_app_runtime_export_retail_sav_live(const struct rvn_app_runtime *rt,
+    const struct rvn_combatant *combatants, uint32_t combatant_count,
+    const struct rvn_nav_actor *nav_opt, const char *path);
+/* Returns 0 on same-level success, 1 on level change (rebuild the world view
+ * and combatant roster, then call rvn_app_runtime_apply_combat_roster), or -1 on error. */
+int rvn_app_runtime_import_retail_sav_live(struct rvn_app_runtime *rt, struct rvn_world *world_opt,
+    struct rvn_walkmap *wm_opt, const struct rvn_catalog *cat_opt,
+    struct rvn_combatant *combatants, uint32_t combatant_count,
+    struct rvn_nav_actor *nav_opt, const char *path);
+int rvn_app_runtime_export_retail_chr(const struct rvn_app_runtime *rt, const char *path);
+int rvn_app_runtime_import_retail_chr(struct rvn_app_runtime *rt, const char *path);
+int rvn_app_runtime_export_retail_chr_live(const struct rvn_app_runtime *rt,
+    const struct rvn_combatant *combatants, uint32_t combatant_count,
+    const struct rvn_nav_actor *nav_opt, const char *path);
+/* Imports a portable retail .chr character (name, stats, skills, resources, inventory)
+ * into the active campaign; when nav != NULL the live map level and player position are preserved. */
+int rvn_app_runtime_import_retail_chr_live(struct rvn_app_runtime *rt,
+    struct rvn_combatant *combatants, uint32_t combatant_count,
+    struct rvn_nav_actor *nav_opt, const char *path);
+int rvn_app_runtime_versus_set_pk_opt_in(struct rvn_app_runtime *rt, uint8_t seat, int opt_in);
+int rvn_app_runtime_versus_loot_corpse(struct rvn_app_runtime *rt, uint8_t looter_seat,
+                                       uint8_t dead_seat);
 int rvn_app_runtime_quick_load(struct rvn_app_runtime *rt,
                                struct rvn_world *world_opt,
                                struct rvn_walkmap *wm_opt,

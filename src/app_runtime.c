@@ -48,6 +48,12 @@ static uint8_t seat_mask(const struct rvn_app_runtime *rt)
     return (uint8_t)((1u << rt->cfg.coop_seats) - 1u);
 }
 
+static uint8_t versus_seat_count(const struct rvn_app_runtime *rt)
+{
+    uint32_t n = rt ? rt->cfg.coop_seats : 0u;
+    return n > RVN_MP_SEATS ? (uint8_t)RVN_MP_SEATS : (uint8_t)n;
+}
+
 struct rvn_app_runtime *rvn_app_runtime_create(const struct rvn_app_live_cfg *cfg,
                                                int vw, int vh)
 {
@@ -58,10 +64,15 @@ struct rvn_app_runtime *rvn_app_runtime_create(const struct rvn_app_live_cfg *cf
         return NULL;
 
     rt->cfg = *cfg;
+    if (cfg->versus_on || (cfg->mp_module_path && *cfg->mp_module_path)) {
+        if (rt->cfg.coop_seats < 2u) rt->cfg.coop_seats = 2u;
+        rt->versus_pking = cfg->versus_on == 2 ? RVN_MP_PK_SELECTABLE : RVN_MP_PK_ALL;
+    }
     if (!rt->cfg.tick_rate_hz)
         rt->cfg.tick_rate_hz = 30u;
     if (!rt->cfg.coop_seats)
         rt->cfg.coop_seats = 1;
+    _Static_assert(RVN_ENDLESS_MAX_SEATS == RVN_MP_SEATS, "coop and multiplayer seat caps must match");
     if (rt->cfg.coop_seats > RVN_ENDLESS_MAX_SEATS)
         rt->cfg.coop_seats = RVN_ENDLESS_MAX_SEATS;
     rt->cfg.endless_players_n = effective_players(rt->cfg.coop_seats,
@@ -70,6 +81,7 @@ struct rvn_app_runtime *rvn_app_runtime_create(const struct rvn_app_live_cfg *cf
         rt->cfg.endless_tier = RVN_ENDLESS_TIER_NORMAL;
 
     rvn_screen_init(&rt->screen, vw, vh);
+    rt->screen.mp_ruleset_idx = rt->versus_pking;
     rt->screen.endless_enabled = cfg->endless_on != 0;
     rt->screen.endless_hardcore = cfg->endless_hardcore != 0;
     rt->screen.endless_tier = (uint8_t)rt->cfg.endless_tier;
@@ -148,10 +160,19 @@ static void close_campaign(struct rvn_app_runtime *rt)
     }
 }
 
+static void clear_mp_chr_templates(struct rvn_app_runtime *rt)
+{
+    for (uint8_t s = 0; s < RVN_MP_SEATS; ++s) {
+        rvn_chr_free(&rt->mp_chr_templates[s]);
+        rt->mp_chr_template_valid[s] = 0u;
+    }
+}
+
 void rvn_app_runtime_destroy(struct rvn_app_runtime *rt)
 {
     if (!rt)
         return;
+    clear_mp_chr_templates(rt);
     rvn_app_runtime_stop_speech(rt);
     rvn_audio_device_close(&rt->audio_dev);
     rvn_audio_mixer_set_music(&rt->audio, NULL);
@@ -430,6 +451,18 @@ static void load_campaign(struct rvn_app_runtime *rt)
             if (rvn_campaign_load_vfs(rt->campaign, module, resources,
                                       have_imagery ? imagery : NULL, NULL) != RVN_CAMPAIGN_OK)
                 close_campaign(rt);
+            else {
+                uint8_t *buf = NULL;
+                size_t len = 0;
+                if (rvn_vfs_read(module, "newgame.sav", RVN_SAVE_MAX_BYTES, &buf, &len) == RVN_VFS_OK) {
+                    struct rvn_sav sav;
+                    rvn_sav_init(&sav);
+                    if (rvn_sav_parse(buf, len, &sav) == RVN_SAVE_OK)
+                        rvn_campaign_capture_sav_template(rt->campaign, &sav);
+                    rvn_sav_free(&sav);
+                    free(buf);
+                }
+            }
         }
     }
     if (rt->hud_art)
@@ -821,6 +854,463 @@ static void sync_coop_stats(struct rvn_coop_seat *seat, const struct rvn_combata
     seat->alive = actor->hp > 0 && actor->state != RVN_COMBAT_DEAD;
 }
 
+static int runtime_pvp_pair_allowed(const struct rvn_app_runtime *rt, uint8_t a, uint8_t b)
+{
+    return rt && rt->coop_active && a != b && a < versus_seat_count(rt) &&
+        b < versus_seat_count(rt) && (rt->versus_pking == RVN_MP_PK_ALL ||
+        (rt->versus_pking == RVN_MP_PK_SELECTABLE &&
+         rt->mp_active && rt->mp.chars[a].pk_opt_in && rt->mp.chars[b].pk_opt_in));
+}
+
+static struct rvn_combatant *seat_combatant(struct rvn_app_runtime *rt, uint8_t seat,
+                                             struct rvn_combatant *actors, uint32_t count)
+{
+    return seat == 0 ? (actors && count ? &actors[0] : NULL) :
+        (seat < rt->cfg.coop_seats ? &rt->coop_combatants[seat] : NULL);
+}
+
+static struct rvn_combatant *versus_nearest(struct rvn_app_runtime *rt, uint8_t seat,
+        struct rvn_combatant *actors, uint32_t count, struct rvn_combatant *source,
+        struct rvn_combatant *target, int range)
+{
+    double best = (double)range * range;
+    if (target) {
+        double dx = (double)target->x - source->x, dy = (double)target->y - source->y;
+        best = dx * dx + dy * dy;
+    }
+    for (uint8_t k = 0; k < versus_seat_count(rt); ++k) {
+        struct rvn_combatant *c = seat_combatant(rt, k, actors, count);
+        if (!runtime_pvp_pair_allowed(rt, seat, k) || !rt->coop.seats[k].alive ||
+            !c || c->hp <= 0 || c->state == RVN_COMBAT_DEAD) continue;
+        double dx = (double)c->x - source->x, dy = (double)c->y - source->y;
+        double d = dx * dx + dy * dy;
+        if (d <= best) { best = d; target = c; }
+    }
+    return target;
+}
+
+static void record_versus_kill(struct rvn_app_runtime *rt, uint8_t killer, uint8_t victim,
+                               const struct rvn_combatant *actor)
+{
+    if (killer >= versus_seat_count(rt) || victim >= versus_seat_count(rt)) return;
+    ++rt->seat_kills[killer];
+    ++rt->seat_deaths[victim];
+    rt->coop.seats[victim].alive = 0;
+    rt->coop.seats[victim].hp = 0;
+    rt->seat_respawn_ticks[victim] = 90u;
+    rt->seat_pvp_ko_mask |= (uint8_t)(1u << victim);
+    if (rt->mp_active) {
+        struct rvn_mp_char *ch = &rt->mp.chars[victim];
+        ++rt->mp.chars[killer].kills;
+        ++ch->deaths;
+        if (ch->corpse_present && ch->corpse_gold > 0) {
+            uint32_t ret = ch->corpse_gold > UINT32_MAX - ch->gold ? UINT32_MAX - ch->gold : ch->corpse_gold;
+            ch->gold += ret; ch->corpse_gold = 0; ch->corpse_present = 0;
+        }
+        uint32_t drop = ch->gold / 4u;
+        if (drop > 0) {
+            ch->gold -= drop;
+            ch->corpse_gold = drop;
+            ch->corpse_present = 1;
+            ch->corpse_x = actor ? actor->x : rt->coop.seats[victim].nav.walker.x;
+            ch->corpse_y = actor ? actor->y : rt->coop.seats[victim].nav.walker.y;
+            ch->corpse_z = actor ? actor->z : rt->coop.seats[victim].nav.walker.z;
+            ch->corpse_level = rt->coop.seats[victim].nav.level;
+        }
+    }
+    rvn_coop_world_policy(&rt->coop);
+    snprintf(rt->toast, sizeof rt->toast, "P%u KO P%u (%u-%u)",
+             (unsigned)killer + 1u, (unsigned)victim + 1u,
+             (unsigned)rt->seat_kills[killer], (unsigned)rt->seat_deaths[victim]);
+    rt->toast_ticks = 60u;
+}
+
+static uint32_t mp_item_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+enum { MP_EQUIP_RECORD_CAP = 512, MP_EQUIP_TREE_DEPTH = 64 };
+struct mp_equip_region { size_t offsets[MP_EQUIP_RECORD_CAP]; size_t count; };
+
+static int has_item_signature(const uint8_t *tail, size_t from, size_t to)
+{
+    static const uint8_t sig[4] = {0xc0, 0x04, 0x40, 0x00};
+    static const uint8_t ff[4] = {0xff, 0xff, 0xff, 0xff};
+    static const uint8_t zeros[12] = {0};
+    for (size_t p = from; to - p >= 62u; ++p) {
+        unsigned int cls = (unsigned int)tail[p] | (unsigned int)tail[p + 1u] << 8;
+        if (cls >= 1u && cls <= 32u &&
+            !memcmp(tail + p + 12u, sig, sizeof sig) &&
+            !memcmp(tail + p + 45u, ff, sizeof ff) &&
+            !memcmp(tail + p + 16u, zeros, sizeof zeros) &&
+            !memcmp(tail + p + 59u, zeros, 2u)) return 1;
+    }
+    return 0;
+}
+
+static size_t mp_equip_item_len(const uint8_t *item, size_t avail)
+{
+    static const uint8_t sig[4] = {0xc0, 0x04, 0x40, 0x00};
+    static const uint8_t ff[4] = {0xff, 0xff, 0xff, 0xff};
+    static const uint8_t zeros[12] = {0};
+    if (avail < 62u) return 0;
+    unsigned int cls = (unsigned int)item[0] | (unsigned int)item[1] << 8;
+    size_t len = 62u + 8u * (size_t)item[61];
+    if (cls < 1u || cls > 32u || len > avail ||
+        memcmp(item + 12u, sig, sizeof sig) || memcmp(item + 45u, ff, sizeof ff) ||
+        memcmp(item + 16u, zeros, sizeof zeros) || memcmp(item + 59u, zeros, 2u)) return 0;
+    for (size_t off = 62u; off < len; off += 8u) {
+        int padded = 0;
+        for (size_t j = 0; j < 4u; ++j) {
+            unsigned int ch = item[off + 4u + j] ^ 0x80u;
+            if (!ch) { if (!j) return 0; padded = 1; }
+            else if (padded || !((ch >= 'A' && ch <= 'Z') ||
+                                 (ch >= '0' && ch <= '9'))) return 0;
+        }
+    }
+    return len;
+}
+
+static int mp_equip_parse_tree(const uint8_t *tail, size_t end, size_t *cur,
+                               struct mp_equip_region *region, unsigned depth)
+{
+    if (depth >= MP_EQUIP_TREE_DEPTH || *cur > end || end - *cur < 4u) return 0;
+    uint32_t count = mp_item_u32(tail + *cur);
+    *cur += 4u;
+    if (count > 256u) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (*cur > end || end - *cur < 2u || tail[*cur] || tail[*cur + 1u] ||
+            region->count == MP_EQUIP_RECORD_CAP) return 0;
+        *cur += 2u;
+        size_t len = mp_equip_item_len(tail + *cur, end - *cur);
+        if (!len) return 0;
+        region->offsets[region->count++] = *cur;
+        *cur += len;
+        if (*cur < end && !(end - *cur >= 2u && !tail[*cur] && !tail[*cur + 1u] &&
+                            mp_equip_item_len(tail + *cur + 2u, end - *cur - 2u)) &&
+            !mp_equip_parse_tree(tail, end, cur, region, depth + 1u)) return 0;
+    }
+    return 1;
+}
+
+static void apply_mp_chr_equipment(struct rvn_combatant *a, const struct rvn_chr *chr,
+                                   const struct rvn_item_catalog *items)
+{
+    static const uint8_t eqsl[4] = {'E' ^ 0x80, 'Q' ^ 0x80, 'S' ^ 0x80, 'L' ^ 0x80};
+    struct rvn_inventory inv;
+    rvn_inv_init(&inv, 0);
+    if (chr->tail && chr->tail_len >= 37u) {
+        const uint8_t *tail = chr->tail;
+        size_t start = 37u + 8u * (size_t)tail[36];
+        if (start <= chr->tail_len) {
+            size_t end = chr->tail_len;
+            if (!mp_equip_item_len(tail + start, end - start) &&
+                end - start >= 2u && tail[start] == 1u && tail[start + 1u] > 0u &&
+                2u + (size_t)tail[start + 1u] <= end - start)
+                start += 2u + (size_t)tail[start + 1u];
+            struct mp_equip_region region = {0};
+            size_t cur = start;
+            while (cur < end && region.count < MP_EQUIP_RECORD_CAP) {
+                size_t len = mp_equip_item_len(tail + cur, end - cur);
+                if (!len) break;
+                region.offsets[region.count++] = cur;
+                cur += len;
+            }
+            if (!region.count || has_item_signature(tail, cur, end)) {
+                region.count = 0;
+                if (end - start >= 4u) {
+                    for (size_t p = start; p <= end - 4u; ++p) {
+                        region.count = 0;
+                        cur = p;
+                        if (mp_equip_parse_tree(tail, end, &cur, &region, 0) &&
+                            cur == end && region.count) {
+                            if (has_item_signature(tail, start, p)) region.count = 0;
+                            break;
+                        }
+                        region.count = 0;
+                    }
+                }
+            }
+            for (size_t i = 0; i < region.count; ++i) {
+                const uint8_t *item = tail + region.offsets[i];
+                size_t len = 62u + 8u * (size_t)item[61];
+                unsigned int cls = (unsigned int)item[0] | (unsigned int)item[1] << 8;
+                uint32_t slot = 0;
+                for (size_t off = 62u; off < len; off += 8u)
+                    if (!memcmp(item + off + 4u, eqsl, sizeof eqsl))
+                        slot = mp_item_u32(item + off);
+                uint32_t type = mp_item_u32(item + 2u);
+                const struct rvn_item_def *def = rvn_item_catalog_find_type(items, type);
+                if (cls != 8u && slot >= 1u && slot <= RVN_EQ_SLOTS && def &&
+                    def->eq_slot == (int32_t)(slot - 1u)) {
+                    inv.equipped[slot - 1u] = (struct rvn_item_stack){ .type_id = type, .count = 1u };
+                    inv.equipped_valid[slot - 1u] = 1;
+                }
+            }
+        }
+    }
+    rvn_inv_sync_equipment(&inv, items, a);
+}
+
+static void apply_mp_char_to_combatant(struct rvn_combatant *a, const struct rvn_mp_char *ch,
+                                        const struct rvn_coop_seat *cs,
+                                        const struct rvn_char_catalog *chars,
+                                        const struct rvn_chr *tmpl_opt,
+                                        const struct rvn_item_catalog *items_opt)
+{
+    int32_t x = a->x, y = a->y, z = a->z, char_idx = a->char_idx;
+    enum rvn_facing facing = a->facing;
+    uint32_t world_entity = a->world_entity;
+    uint8_t is_player = a->is_player, pvp_opt_in = a->pvp_opt_in;
+    const char *init_name = ch->archetype[0] ? ch->archetype : ch->name;
+    if (chars && rvn_char_catalog_index(chars, init_name) < 0)
+        init_name = ch->name;
+    struct rvn_combat_rules rules;
+    rvn_combat_rules_defaults(&rules);
+    rvn_combatant_init(a, &rules, chars, init_name, ch->level > 0 ? ch->level : 1, 1);
+    a->x = x; a->y = y; a->z = z; a->facing = facing;
+    a->world_entity = world_entity; a->is_player = is_player ? is_player : 1u;
+    a->pvp_opt_in = pvp_opt_in;
+    if (a->char_idx < 0 && char_idx >= 0) a->char_idx = char_idx;
+    a->strength_mod = (ch->strn - 10) * 5;
+    a->defense_mod = (ch->agil - 10) * 2;
+    a->attack_mod = (ch->rflx - 10) * 2;
+    if (tmpl_opt && items_opt && items_opt->count > 0)
+        apply_mp_chr_equipment(a, tmpl_opt, items_opt);
+    char nm[sizeof a->name];
+    snprintf(nm, sizeof nm, "%s", ch->name);
+    memcpy(a->name, nm, strlen(nm) + 1u);
+    a->max_hp = cs->max_hp; a->max_mana = cs->max_mana; a->max_stamina = cs->max_stamina;
+    a->mana = cs->mana; a->stamina = cs->stamina;
+    a->hp = cs->hp;
+    if (!cs->alive || a->hp <= 0) {
+        a->hp = 0;
+        a->state = RVN_COMBAT_DEAD;
+    }
+}
+
+static void sync_versus_p1(struct rvn_app_runtime *rt, struct rvn_combatant *combatants,
+                           uint32_t count, const struct rvn_char_catalog *chars)
+{
+    if (rt && rt->p1_coop_restore_pending && combatants && count > 0) {
+        if (rt->has_pre_versus_p1) {
+            int32_t lx = combatants[0].x, ly = combatants[0].y, lz = combatants[0].z;
+            enum rvn_facing lf = combatants[0].facing;
+            uint32_t we = combatants[0].world_entity;
+            combatants[0] = rt->pre_versus_seats[0];
+            combatants[0].x = lx; combatants[0].y = ly; combatants[0].z = lz;
+            combatants[0].facing = lf; combatants[0].world_entity = we;
+            rt->has_pre_versus_p1 = 0u;
+            rt->p1_coop_revive_pending = 0u;
+        }
+        if (rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[0].hc_dead) {
+            combatants[0].hp = 0;
+            combatants[0].state = RVN_COMBAT_DEAD;
+        }
+        if (combatants[0].hp > 0 && combatants[0].state == RVN_COMBAT_DEAD) {
+            combatants[0].state = RVN_COMBAT_IDLE;
+            combatants[0].poison_ticks = 0; combatants[0].poison_attacker_idx = -1;
+            combatants[0].last_attacker_idx = -1; combatants[0].paralyze_ticks = 0;
+            combatants[0].iced_ticks = 0;
+        }
+        if (rt->coop_active) {
+            rt->coop_combatants[0] = combatants[0];
+            sync_coop_stats(&rt->coop.seats[0], &combatants[0]);
+            rvn_coop_world_policy(&rt->coop);
+        }
+        rt->p1_coop_restore_pending = 0u;
+    }
+    if (rt && rt->p1_coop_revive_pending && combatants && count > 0) {
+        struct rvn_combatant *a = &combatants[0];
+        const struct rvn_coop_seat *seat = &rt->coop.seats[0];
+        a->hp = seat->hp; a->max_hp = seat->max_hp;
+        a->mana = seat->mana; a->max_mana = seat->max_mana;
+        a->stamina = seat->stamina; a->max_stamina = seat->max_stamina;
+        if (a->state == RVN_COMBAT_DEAD) a->state = RVN_COMBAT_IDLE;
+        a->poison_ticks = 0; a->poison_attacker_idx = -1; a->last_attacker_idx = -1;
+        a->paralyze_ticks = 0; a->iced_ticks = 0;
+        if (rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[0].hc_dead) { a->hp = 0; a->state = RVN_COMBAT_DEAD; }
+        rt->p1_coop_revive_pending = 0u;
+    }
+    if (rt && rt->mp_active && rt->versus_p1_sync_pending && combatants && count > 0) {
+        int preserve_effects = rt->versus_p1_preserve_effects && rt->coop.seats[0].alive;
+        struct rvn_combatant effects = combatants[0];
+        if (!rt->has_pre_versus_p1) {
+            rt->pre_versus_seats[0] = combatants[0];
+            rt->has_pre_versus_p1 = 1u;
+        }
+        apply_mp_char_to_combatant(&combatants[0], &rt->mp.chars[0], &rt->coop.seats[0], chars,
+                                   rt->mp_chr_template_valid[0] ? &rt->mp_chr_templates[0] : NULL,
+                                   rt->campaign ? &rt->campaign->items : NULL);
+        if (preserve_effects) {
+            combatants[0].poison_ticks = effects.poison_ticks;
+            combatants[0].poison_attacker_idx = effects.poison_attacker_idx;
+            combatants[0].last_attacker_idx = effects.last_attacker_idx;
+            combatants[0].paralyze_ticks = effects.paralyze_ticks;
+            combatants[0].iced_ticks = effects.iced_ticks;
+            combatants[0].knockback_dx = effects.knockback_dx;
+            combatants[0].knockback_dy = effects.knockback_dy;
+            combatants[0].knockback_ticks = effects.knockback_ticks;
+        }
+        rt->versus_p1_preserve_effects = 0u;
+        if (!rt->coop.seats[0].alive) {
+            combatants[0].hp = 0;
+            combatants[0].state = RVN_COMBAT_DEAD;
+        }
+        combatants[0].x = rt->coop.seats[0].nav.walker.x;
+        combatants[0].y = rt->coop.seats[0].nav.walker.y;
+        combatants[0].z = rt->coop.seats[0].nav.walker.z;
+        combatants[0].facing = rt->coop.seats[0].nav.facing;
+        rt->versus_p1_sync_pending = 0u;
+        rt->versus_p1_name_sync_pending = 0u;
+    }
+    if (rt && rt->mp_active && rt->versus_p1_name_sync_pending && combatants && count > 0) {
+        snprintf(combatants[0].name, sizeof combatants[0].name, "%s", rt->mp.chars[0].name);
+        rt->versus_p1_name_sync_pending = 0u;
+    }
+}
+
+
+static int cmp_vfs_entry_path(const void *a, const void *b)
+{
+    const struct rvn_vfs_entry_info *left = a, *right = b;
+    int result = strcasecmp(left->path, right->path);
+    return result ? result : strcmp(left->path, right->path);
+}
+
+static int init_versus_session(struct rvn_app_runtime *rt, const struct rvn_walkmap *wm,
+                                const struct rvn_nav_actor *spawn, int require_module_level)
+{
+    rt->versus_p1_preserve_effects = 0u;
+    clear_mp_chr_templates(rt);
+    if (rt->cfg.coop_seats > RVN_MP_SEATS)
+        rt->cfg.coop_seats = RVN_MP_SEATS;
+    rt->mp_active = 0;
+    memset(rt->seat_kills, 0, sizeof rt->seat_kills);
+    memset(rt->seat_deaths, 0, sizeof rt->seat_deaths);
+    memset(rt->seat_respawn_ticks, 0, sizeof rt->seat_respawn_ticks);
+    rt->seat_pvp_ko_mask = 0u;
+    struct rvn_mp_module *mod = calloc(1, sizeof *mod);
+    if (!mod) return -1;
+    rvn_mp_module_init(mod);
+    struct rvn_mp_char loaded[RVN_MP_SEATS];
+    struct rvn_chr loaded_chrs[RVN_MP_SEATS] = {{0}};
+    uint8_t nloaded = 0;
+    if (rt->cfg.mp_module_path && *rt->cfg.mp_module_path) {
+        struct rvn_vfs vfs;
+        rvn_vfs_init(&vfs);
+        if ((rvn_vfs_mount_zip(&vfs, rt->cfg.mp_module_path) != RVN_VFS_OK &&
+             rvn_vfs_mount_dir(&vfs, rt->cfg.mp_module_path) != RVN_VFS_OK) ||
+            rvn_mp_module_load_vfs(&vfs, "module.def", mod) != 0) {
+            rvn_vfs_destroy(&vfs);
+            free(mod);
+            return -1;
+        }
+        {
+            struct rvn_vfs_entry_info *entries = NULL;
+            size_t count = 0;
+            if (rvn_vfs_list(&vfs, "", &entries, &count) == RVN_VFS_OK) {
+                if (count > 1) qsort(entries, count, sizeof *entries, cmp_vfs_entry_path);
+                for (size_t i = 0; i < count && nloaded < RVN_MP_SEATS; ++i) {
+                    size_t len = strlen(entries[i].path);
+                    if (len < 4 || strcasecmp(entries[i].path + len - 4, ".chr")) continue;
+                    uint8_t *buf = NULL; size_t size = 0;
+                    struct rvn_chr chr = {0};
+                    if (rvn_vfs_read(&vfs, entries[i].path, 4u << 20, &buf, &size) == RVN_VFS_OK &&
+                        rvn_chr_parse(buf, size, &chr) == RVN_SAVE_OK &&
+                        rvn_mp_char_from_chr(&loaded[nloaded], &chr) == 0) {
+                        loaded_chrs[nloaded++] = chr;
+                        rvn_chr_init(&chr);
+                    }
+                    rvn_chr_free(&chr);
+                    free(buf);
+                }
+                free(entries);
+            }
+        }
+        rvn_vfs_destroy(&vfs);
+        if (require_module_level && mod->startpos_count > 0 &&
+            mod->startpos[0].level != spawn->level) {
+            for (uint8_t s = 0; s < nloaded; ++s) rvn_chr_free(&loaded_chrs[s]);
+            free(mod);
+            return -1;
+        }
+    } else {
+        mod->flags = RVN_MP_MOD_MULTIPLAYER | RVN_MP_MOD_DEATHMATCH;
+        mod->defaults.res_penalty = RVN_MP_RES_ATPARTY;
+        mod->defaults.exp_penalty_pct = 25;
+    }
+    if (!mod->dir_name[0]) snprintf(mod->dir_name, sizeof mod->dir_name, "%s", "LocalVersus");
+    if (!mod->display_name[0]) snprintf(mod->display_name, sizeof mod->display_name, "%s", "LocalVersus");
+    mod->defaults.session_flags = (mod->defaults.session_flags | RVN_MP_SESOPT_LOOTCORPSES) & ~RVN_MP_SESOPT_PASSREQUIRED;
+    mod->defaults.pking = (enum rvn_mp_pking)(rt->versus_pking ? rt->versus_pking : RVN_MP_PK_ALL);
+    mod->defaults.min_level = mod->defaults.max_level = 0;
+    mod->defaults.access = RVN_MP_ACCESS_OPEN;
+    mod->defaults.max_players = versus_seat_count(rt);
+    if (mod->defaults.max_online > RVN_MP_SEATS)
+        mod->defaults.max_online = (uint8_t)RVN_MP_SEATS;
+    if (mod->defaults.max_online && mod->defaults.max_online < versus_seat_count(rt))
+        mod->defaults.max_online = versus_seat_count(rt);
+    if (rvn_mp_session_init(&rt->mp, mod, NULL, UINT64_C(1)) == 0) {
+        for (uint8_t s = 0; s < versus_seat_count(rt); ++s) {
+            struct rvn_mp_char ch;
+            if (s < nloaded) ch = loaded[s];
+            else {
+                rvn_mp_char_defaults(&ch, seat_names[s], "Warrior");
+                if (!ch.gold) ch.gold = 200u;
+            }
+            ch.pk_opt_in = rt->versus_pking == RVN_MP_PK_ALL;
+            ch.host_validated = 1u;
+            if (s == 0 && rt->screen.mp_player_name[0] != '\0' &&
+                (nloaded == 0 || rt->screen.mp_player_name_edited))
+                snprintf(ch.name, sizeof ch.name, "%s", rt->screen.mp_player_name);
+            if (rvn_mp_seat_assign(&rt->mp, s, &ch, s) != 0) {
+                for (uint8_t i = 0; i < nloaded; ++i) rvn_chr_free(&loaded_chrs[i]);
+                free(mod);
+                return -1;
+            }
+        }
+        int vw = rt->screen.viewport_w > 0 ? rt->screen.viewport_w : 640;
+        int vh = rt->screen.viewport_h > 0 ? rt->screen.viewport_h : 480;
+        int ok = rt->mp.mod.startpos_count && rt->mp.mod.startpos[0].level == spawn->level &&
+            rvn_mp_session_begin(&rt->mp, wm, vw, vh) == 0;
+        if (!ok && (!require_module_level || !rt->cfg.mp_module_path || !*rt->cfg.mp_module_path)) {
+            rt->mp.mod.startpos_count = 1;
+            rt->mp.mod.startpos[0].level = spawn->level;
+            rt->mp.mod.startpos[0].point_count = 1;
+            rt->mp.mod.startpos[0].points[0] = (struct rvn_mp_point){spawn->walker.x, spawn->walker.y, spawn->walker.z};
+            ok = rvn_mp_session_begin(&rt->mp, wm, vw, vh) == 0;
+        }
+        if (ok) {
+            for (uint8_t s = 0; s < nloaded; ++s) {
+                rt->mp_chr_templates[s] = loaded_chrs[s];
+                rt->mp_chr_template_valid[s] = 1u;
+                rvn_chr_init(&loaded_chrs[s]);
+            }
+            rt->coop = rt->mp.coop;
+            if (!rt->has_pre_versus_coop) {
+                for (uint8_t s = 1; s < versus_seat_count(rt); ++s)
+                    rt->pre_versus_seats[s] = rt->coop_combatants[s];
+                rt->has_pre_versus_coop = 1u;
+            }
+            for (uint8_t s = 0; s < versus_seat_count(rt); ++s) {
+                apply_mp_char_to_combatant(&rt->coop_combatants[s], &rt->mp.chars[s],
+                                           &rt->coop.seats[s], rt->char_catalog,
+                                           rt->mp_chr_template_valid[s] ? &rt->mp_chr_templates[s] : NULL,
+                                           rt->campaign ? &rt->campaign->items : NULL);
+                sync_coop_combatant_pose(rt, s);
+            }
+            rt->mp_active = 1;
+            rt->versus_p1_sync_pending = 1u;
+            rt->versus_p1_nav_sync_pending = 1u;
+        }
+    }
+    for (uint8_t s = 0; s < nloaded; ++s) rvn_chr_free(&loaded_chrs[s]);
+    free(mod);
+    return rt->mp_active == 1 ? 0 : -1;
+}
+
 static void restore_combatant(struct rvn_combatant *dst, const struct rvn_combatant *src)
 {
     int32_t live_char = dst->char_idx;
@@ -833,8 +1323,11 @@ static void restore_combatant(struct rvn_combatant *dst, const struct rvn_combat
 void rvn_app_runtime_apply_combat_roster(struct rvn_app_runtime *rt,
                                         struct rvn_combatant *combatants, uint32_t combatant_count)
 {
-    if (!rt || !rt->saved_roster)
+    if (!rt) return;
+    if (!rt->saved_roster) {
+        sync_versus_p1(rt, combatants, combatant_count, rt->char_catalog);
         return;
+    }
     if (combatants && combatant_count) {
         if (rt->has_saved_roster) {
             uint32_t count = combatant_count < rt->saved_roster_count ?
@@ -850,6 +1343,7 @@ void rvn_app_runtime_apply_combat_roster(struct rvn_app_runtime *rt,
         combatants[0].max_stamina = rt->saved_roster[0].max_stamina;
         rt->last_player_hits_landed = combatants[0].hits_landed;
     }
+    sync_versus_p1(rt, combatants, combatant_count, rt->char_catalog);
     if (rt->coop_active) {
         if (combatants && combatant_count) {
             rt->coop_combatants[0] = combatants[0];
@@ -890,6 +1384,26 @@ int rvn_app_runtime_init_world(struct rvn_app_runtime *rt,
 
     close_movie(rt);
     close_campaign(rt);
+    rt->mp_active = 0;
+    clear_mp_chr_templates(rt);
+    rt->versus_p1_sync_pending = 0u;
+    rt->versus_p1_preserve_effects = 0u;
+    rt->versus_p1_name_sync_pending = 0u;
+    rt->versus_p1_nav_sync_pending = 0u;
+    rt->p1_coop_revive_pending = 0u;
+    rt->seat_pvp_ko_mask = 0u;
+    memset(rt->seat_kills, 0, sizeof rt->seat_kills);
+    memset(rt->seat_deaths, 0, sizeof rt->seat_deaths);
+    memset(rt->seat_respawn_ticks, 0, sizeof rt->seat_respawn_ticks);
+    rt->has_last_combat_rules = 0u;
+    rt->has_pre_versus_p1 = 0u;
+    rt->has_pre_versus_coop = 0u;
+    rt->p1_coop_restore_pending = 0u;
+    rt->live_walkmap = wm_opt;
+    rt->require_module_level = world_opt != NULL;
+    rt->has_live_spawn = spawn_nav_opt != NULL;
+    if (spawn_nav_opt)
+        rt->live_spawn_nav = *spawn_nav_opt;
     rt->char_catalog = chars_opt;
     free(rt->saved_roster);
     rt->saved_roster = NULL;
@@ -944,6 +1458,16 @@ int rvn_app_runtime_init_world(struct rvn_app_runtime *rt,
             seat->max_stamina = actor->max_stamina;
             seat->mana = actor->mana;
             seat->max_mana = actor->max_mana;
+        }
+    }
+    if (rt->coop_active && wm_opt && spawn_nav_opt &&
+        (rt->versus_pking != RVN_MP_PK_NONE || (rt->cfg.mp_module_path && *rt->cfg.mp_module_path))) {
+        if (init_versus_session(rt, wm_opt, spawn_nav_opt, world_opt != NULL) != 0) {
+            rt->versus_pking = RVN_MP_PK_NONE;
+            rt->mp_active = 0;
+            return report_error(err_buf, err_cap,
+                (rt->cfg.mp_module_path && *rt->cfg.mp_module_path) ?
+                "Could not load multiplayer module" : "Could not start local versus session");
         }
     }
     if (rt->cfg.data_dir && rt->cfg.data_dir[0]) {
@@ -1141,7 +1665,136 @@ int rvn_app_runtime_menu_blocks_gameplay(const struct rvn_app_runtime *rt)
 
 static void sync_menu_settings(struct rvn_app_runtime *rt)
 {
-    retry_pending_hardcore_deaths(rt);
+    if (rt->screen.mp_start_requested) {
+        uint8_t prev_pking = rt->versus_pking;
+        uint8_t prev_coop_active = rt->coop_active;
+        uint32_t prev_coop_seats = rt->cfg.coop_seats;
+        rt->versus_pking = rt->screen.mp_ruleset_idx == 1u ? RVN_MP_PK_ALL :
+            rt->screen.mp_ruleset_idx == 2u ? RVN_MP_PK_SELECTABLE : RVN_MP_PK_NONE;
+        if (prev_pking != RVN_MP_PK_NONE && rt->versus_pking == RVN_MP_PK_NONE) {
+            for (uint8_t s = 0; s < versus_seat_count(rt); ++s) {
+                struct rvn_coop_seat *seat = &rt->coop.seats[s];
+                if ((rt->seat_pvp_ko_mask & (1u << s)) != 0u &&
+                    !(rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[s].hc_dead) &&
+                    (!seat->alive || seat->hp <= 0)) {
+                    seat->alive = 1u;
+                    seat->hp = seat->max_hp > 0 ? seat->max_hp : 100;
+                    seat->mana = seat->max_mana;
+                    seat->stamina = seat->max_stamina;
+                    if (s >= 1) {
+                        struct rvn_combatant *a = &rt->coop_combatants[s];
+                        a->poison_ticks = 0; a->poison_attacker_idx = -1; a->last_attacker_idx = -1;
+                        a->paralyze_ticks = 0; a->iced_ticks = 0;
+                        rt->coop_combatants[s].hp = seat->hp;
+                        rt->coop_combatants[s].mana = seat->mana;
+                        rt->coop_combatants[s].stamina = seat->stamina;
+                        rt->coop_combatants[s].state = RVN_COMBAT_IDLE;
+                    } else {
+                        rt->p1_coop_revive_pending = 1u;
+                    }
+                }
+            }
+            rt->p1_coop_restore_pending = 1u;
+            if (rt->has_pre_versus_p1 &&
+                !(rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[0].hc_dead) &&
+                rt->pre_versus_seats[0].hp > 0)
+                sync_coop_stats(&rt->coop.seats[0], &rt->pre_versus_seats[0]);
+            if (rt->has_pre_versus_coop) {
+                for (uint8_t s = 1; s < versus_seat_count(rt); ++s) {
+                    rt->coop_combatants[s] = rt->pre_versus_seats[s];
+                    if (rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[s].hc_dead) {
+                        rt->coop_combatants[s].hp = 0;
+                        rt->coop_combatants[s].state = RVN_COMBAT_DEAD;
+                    }
+                    sync_coop_combatant_pose(rt, s);
+                    sync_coop_stats(&rt->coop.seats[s], &rt->coop_combatants[s]);
+                }
+                rt->has_pre_versus_coop = 0u;
+            }
+            rvn_coop_world_policy(&rt->coop);
+            if (rt->mp_active) rt->mp.coop = rt->coop;
+            rt->seat_pvp_ko_mask = 0u;
+            memset(rt->seat_respawn_ticks, 0, sizeof rt->seat_respawn_ticks);
+        }
+        if (rt->versus_pking == RVN_MP_PK_NONE) {
+            rt->mp_active = 0;
+            clear_mp_chr_templates(rt);
+            memset(rt->seat_respawn_ticks, 0, sizeof rt->seat_respawn_ticks);
+        }
+        if (rt->live_walkmap && (rt->coop_active || rt->has_live_spawn)) {
+            if (!rt->coop_active && rt->has_live_spawn) {
+                if (rt->cfg.coop_seats < 2) rt->cfg.coop_seats = 2;
+                const struct rvn_nav_actor *nav = &rt->live_spawn_nav;
+                const struct rvn_walker *spawn = &nav->walker;
+                rt->coop_active = rvn_coop_world_begin(&rt->coop, rt->live_walkmap, nav->level,
+                    spawn->x, spawn->y, spawn->z, seat_mask(rt),
+                    (int32_t)(rt->screen.viewport_w > 0 ? rt->screen.viewport_w : 640),
+                    (int32_t)(rt->screen.viewport_h > 0 ? rt->screen.viewport_h : 480),
+                    16, 24) == 0;
+                if (rt->coop_active) {
+                    struct rvn_combat_rules rules;
+                    rvn_combat_rules_defaults(&rules);
+                    for (uint8_t s = 1; s < versus_seat_count(rt); ++s) {
+                        struct rvn_combatant *actor = &rt->coop_combatants[s];
+                        struct rvn_coop_seat *coop_seat = &rt->coop.seats[s];
+                        rvn_combatant_init(actor, &rules, rt->char_catalog, seat_names[s], 1, 1);
+                        sync_coop_combatant_pose(rt, s);
+                        coop_seat->hp = actor->hp;
+                        coop_seat->max_hp = actor->max_hp;
+                        coop_seat->stamina = actor->stamina;
+                        coop_seat->max_stamina = actor->max_stamina;
+                        coop_seat->mana = actor->mana;
+                        coop_seat->max_mana = actor->max_mana;
+                    }
+                }
+            }
+        }
+        if (rt->versus_pking != RVN_MP_PK_NONE &&
+            (!rt->coop_active || (!rt->mp_active &&
+             init_versus_session(rt, rt->live_walkmap, &rt->coop.seats[0].nav,
+                                 rt->require_module_level) != 0))) {
+            rt->versus_pking = prev_pking;
+            rt->screen.mp_ruleset_idx = rt->versus_pking == RVN_MP_PK_ALL ? 1u :
+                rt->versus_pking == RVN_MP_PK_SELECTABLE ? 2u : 0u;
+            rt->screen.mp_duel_opt_in_mask = 0u;
+            if (rt->mp_active) {
+                for (uint8_t s = 0; s < RVN_MP_SEATS; ++s)
+                    rt->screen.mp_duel_opt_in_mask |= (uint32_t)rt->mp.chars[s].pk_opt_in << s;
+            }
+            rt->p1_coop_restore_pending = 0u;
+            rt->p1_coop_revive_pending = 0u;
+            if (!prev_coop_active) {
+                rt->coop_active = 0;
+                rt->cfg.coop_seats = prev_coop_seats;
+                memset(&rt->coop, 0, sizeof rt->coop);
+            }
+            rvn_screen_show_error(&rt->screen, "Could not start local versus session");
+        }
+        if (rt->mp_active) {
+            if (rt->screen.mp_player_name[0] != '\0' &&
+                rt->screen.mp_player_name_edited &&
+                strcmp(rt->mp.chars[0].name, rt->screen.mp_player_name) != 0) {
+                snprintf(rt->mp.chars[0].name, sizeof rt->mp.chars[0].name, "%s", rt->screen.mp_player_name);
+                snprintf(rt->coop_combatants[0].name, sizeof rt->coop_combatants[0].name, "%s", rt->mp.chars[0].name);
+                rt->versus_p1_name_sync_pending = 1u;
+            }
+            rt->mp.opts.pking = (enum rvn_mp_pking)rt->versus_pking;
+            if (rt->versus_pking == RVN_MP_PK_SELECTABLE) {
+                for (uint8_t s = 0; s < versus_seat_count(rt); ++s)
+                    rt->mp.chars[s].pk_opt_in = (rt->screen.mp_duel_opt_in_mask >> s) & 1u;
+            } else if (rt->versus_pking == RVN_MP_PK_ALL && prev_pking != RVN_MP_PK_ALL) {
+                for (uint8_t s = 0; s < versus_seat_count(rt); ++s)
+                    rt->mp.chars[s].pk_opt_in = 1u;
+            }
+        }
+        if (prev_pking == RVN_MP_PK_ALL && rt->versus_pking == RVN_MP_PK_SELECTABLE) {
+            for (uint8_t s = 0; s < versus_seat_count(rt); ++s)
+                if ((rt->seat_pvp_ko_mask & (1u << s)) == 0u)
+                    rt->seat_respawn_ticks[s] = 0u;
+        }
+        rt->screen.mp_start_requested = 0u;
+    }
+
     if (rt->endless_ready && rt->cfg.endless_hardcore && rt->pending_hc_death_mask &&
         (!rt->screen.endless_enabled || !rt->screen.endless_hardcore || rt->screen.should_quit)) {
         rt->screen.should_quit = 0;
@@ -1536,6 +2189,48 @@ static void apply_spell_aoe_pulse(struct rvn_app_runtime *rt, uint8_t seat,
         }
         ++hits;
     }
+    if (rt->coop_active && rt->versus_pking != RVN_MP_PK_NONE && only_target_idx < 0 && radius > 0) {
+        for (uint8_t k = 0; k < versus_seat_count(rt) && (max_hits < 0 || hits < max_hits); ++k) {
+            struct rvn_combatant *c = seat_combatant(rt, k, combatants, combatant_count);
+            if (!runtime_pvp_pair_allowed(rt, seat, k) || !c || c == skip_target ||
+                !rt->coop.seats[k].alive || c->hp <= 0) continue;
+            int64_t dx = (int64_t)c->x - tx, dy = (int64_t)c->y - ty;
+            if (llabs(dx) > radius || llabs(dy) > radius || dx * dx + dy * dy > (int64_t)radius * radius) continue;
+            int32_t old_hp = c->hp;
+            int32_t old_poison = c->poison_ticks;
+            if (var) {
+                int32_t mana = caster->mana;
+                uint32_t cooldown = sheet ? sheet->spell_cooldown : 0u;
+                if (caster->mana < var->mana_cost) caster->mana = var->mana_cost;
+                if (sheet) sheet->spell_cooldown = 0;
+                (void)rvn_spell_cast(caster, sheet, c, NULL, &rt->campaign->spells, variant_idx, &rt->campaign->chars, rng, NULL);
+                caster->mana = mana;
+                if (sheet) sheet->spell_cooldown = cooldown;
+            }
+            if (bonus_damage > 0 && c->hp > 0) {
+                c->hp = c->hp > bonus_damage ? (int32_t)(c->hp - bonus_damage) : 0;
+                if (!c->hp) c->state = RVN_COMBAT_DEAD;
+            }
+            if (c->poison_ticks > old_poison)
+                c->poison_attacker_idx = seat == 0 ? 0 : (int32_t)(combatant_count + (seat - 1u));
+            if (old_hp > 0 && c->hp == 0) record_versus_kill(rt, seat, k, c);
+            sync_coop_stats(&rt->coop.seats[k], c);
+            ++hits;
+        }
+    }
+}
+
+static void rollback_mp_lobby_if_popped(struct rvn_app_runtime *rt,
+                                        enum rvn_screen_id before, uint32_t prev_depth)
+{
+    if (before == RVN_SCREEN_MP_LOBBY && rvn_screen_current(&rt->screen) != RVN_SCREEN_MP_LOBBY &&
+        rt->screen.depth < prev_depth && !rt->screen.mp_start_requested) {
+        rt->screen.mp_ruleset_idx = rt->versus_pking == RVN_MP_PK_ALL ? 1u :
+            rt->versus_pking == RVN_MP_PK_SELECTABLE ? 2u : 0u;
+        rt->screen.mp_duel_opt_in_mask = 0u;
+        for (uint8_t s = 0; s < RVN_MP_SEATS; ++s)
+            rt->screen.mp_duel_opt_in_mask |= (uint32_t)rt->mp.chars[s].pk_opt_in << s;
+    }
 }
 
 int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd *cmd,
@@ -1576,8 +2271,10 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
         uint64_t prev_tr = rt->screen.transitions;
         uint32_t prev_focus = rt->screen.depth ? rt->screen.focus[rt->screen.depth - 1u] : 0u;
         uint32_t item_count = rvn_screen_items(&rt->screen, NULL, 0);
+        uint32_t prev_depth = rt->screen.depth;
         int handled = rvn_screen_handle_cmd(&rt->screen, cmd);
         enum rvn_screen_id after = rvn_screen_current(&rt->screen);
+        rollback_mp_lobby_if_popped(rt, before, prev_depth);
         if (before == RVN_SCREEN_LOAD_SAVE && rt->screen.transitions != prev_tr &&
             cmd->edge == RVN_EDGE_PRESS && cmd->action == RVN_ACT_MENU_CONFIRM &&
             item_count > 0 && (prev_focus % item_count) < 4u) {
@@ -1589,6 +2286,16 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
             (void)rvn_app_runtime_play_movie(rt, "MIX_CREDITS.SMK");
         sync_menu_settings(rt);
         return pause ? 1 : handled;
+    }
+
+    if (cmd->action == RVN_ACT_INTERACT && cmd->edge == RVN_EDGE_PRESS &&
+        rt->coop_active && rt->mp_active && rt->versus_pking != RVN_MP_PK_NONE &&
+        cmd->seat < versus_seat_count(rt)) {
+        for (uint8_t d = 0; d < versus_seat_count(rt); ++d) {
+            if (d != cmd->seat && rt->mp.chars[d].corpse_present &&
+                rt->mp.chars[d].corpse_gold > 0 &&
+                rvn_app_runtime_versus_loot_corpse(rt, cmd->seat, d) == 0) return 1;
+        }
     }
 
     if (rt->coop_active && cmd->seat > 0 && cmd->seat < rt->cfg.coop_seats &&
@@ -1623,6 +2330,8 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
             ? rt->char_catalog : (rt->campaign ? &rt->campaign->chars : NULL);
         struct rvn_combatant *target =
             nearest_enemy_from(chars, combatants, combatant_count, attacker, 192);
+        if (rt->versus_pking != RVN_MP_PK_NONE)
+            target = versus_nearest(rt, seat, combatants, combatant_count, attacker, target, 192);
         int32_t dist = 32;
         if (target) {
             int64_t dx = (int64_t)target->x - attacker->x;
@@ -1711,6 +2420,8 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
         int is_ice = spell_is_ice(sdef, var);
         struct rvn_combatant *target =
             nearest_enemy_from_ex(chars, combatants, combatant_count, caster, 320, is_ice);
+        if (rt->coop_active && rt->versus_pking != RVN_MP_PK_NONE)
+            target = versus_nearest(rt, seat, combatants, combatant_count, caster, target, 320);
         const int is_self_spell = spell_is_self_target(sdef, var);
         if (!target && !is_self_spell && spell_is_drain(sdef, var)) {
             rt->seat_spell_cooldown[seat] = 18;
@@ -1740,6 +2451,8 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
         int32_t vy = clamp_coord((int64_t)caster->y + fdy * step);
         struct rvn_combatant dummy = {.x = vx, .y = vy, .z = caster->z, .hp = 1000};
         struct rvn_combatant *spell_target = is_self_spell ? caster : (target ? target : &dummy);
+        int32_t old_target_hp = spell_target->hp;
+        int32_t old_poison = spell_target->poison_ticks;
         struct rvn_combatant *cast_target = delayed_cast ? &dummy : spell_target;
         int32_t tx = spell_target->x, ty = spell_target->y;
         struct rvn_char_sheet *sheet = seat == 0 && rt->campaign ? &rt->campaign->sheet : NULL;
@@ -1782,6 +2495,18 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
             if (spell_target->hp == 0) {
                 spell_target->state = RVN_COMBAT_DEAD;
                 memcpy(spell_target->anim_state, "death", sizeof "death");
+            }
+        }
+        if (!delayed_cast && spell_target->poison_ticks > old_poison)
+            spell_target->poison_attacker_idx = seat == 0 ? 0 : (int32_t)(combatant_count + (seat - 1u));
+        if (!delayed_cast && old_target_hp > 0 && spell_target->hp == 0) {
+            for (uint8_t k = 0; k < versus_seat_count(rt); ++k) {
+                if (runtime_pvp_pair_allowed(rt, seat, k) &&
+                    seat_combatant(rt, k, combatants, combatant_count) == spell_target) {
+                    record_versus_kill(rt, seat, k, spell_target);
+                    sync_coop_stats(&rt->coop.seats[k], spell_target);
+                    break;
+                }
             }
         }
         int32_t aoe_radius = var ? (var->radius > var->range_dmg_radius ? var->radius : var->range_dmg_radius) : 0;
@@ -1995,7 +2720,9 @@ int rvn_app_runtime_handle_pointer(struct rvn_app_runtime *rt, int32_t x, int32_
             }
         }
     }
+    uint32_t prev_depth = rt->screen.depth;
     int handled = rvn_screen_handle_pointer(&rt->screen, x, y, kind, pressed);
+    rollback_mp_lobby_if_popped(rt, before, prev_depth);
     enum rvn_screen_id after = rvn_screen_current(&rt->screen);
     if (before == RVN_SCREEN_LOAD_SAVE && pressed &&
         rt->screen.transitions != prev_tr && clicked_slot < 4u) {
@@ -2175,11 +2902,80 @@ static void step_coop_combat(struct rvn_app_runtime *rt, uint8_t seat,
                              const struct rvn_char_catalog *chars, struct rvn_rng *rng)
 {
     struct rvn_combatant *attacker = &rt->coop_combatants[seat];
+    int32_t self_hp_before = attacker->hp;
+    const struct rvn_combat_rules *rules = rt->has_last_combat_rules ?
+        &rt->last_combat_rules : (rt->campaign ? &rt->campaign->combat_rules : NULL);
     if (attacker->char_idx < 0 && combatants && combatant_count > 0) {
         attacker->char_idx = combatants[0].char_idx;
         attacker->is_player = 1;
     }
-    if (attacker->state == RVN_COMBAT_WINDUP && combatants && combatant_count > 1) {
+    if (rt->versus_pking != RVN_MP_PK_NONE && attacker->state == RVN_COMBAT_WINDUP) {
+        struct rvn_combatant pair[RVN_MP_SEATS + 1u];
+        struct rvn_combatant *refs[RVN_MP_SEATS + 1u];
+        uint8_t ref_seat[RVN_MP_SEATS + 1u];
+        uint32_t before_blocked[RVN_MP_SEATS + 1u];
+        uint32_t n = 1u;
+        pair[0] = *attacker;
+        for (uint8_t k = 0; k < versus_seat_count(rt); ++k) {
+            if (!runtime_pvp_pair_allowed(rt, seat, k)) continue;
+            struct rvn_combatant *cand = seat_combatant(rt, k, combatants, combatant_count);
+            if (!cand || cand->hp <= 0 || cand->state == RVN_COMBAT_DEAD) continue;
+            double dx = (double)cand->x - attacker->x, dy = (double)cand->y - attacker->y;
+            if (dx * dx + dy * dy > 192.0 * 192.0) continue;
+            refs[n] = cand; ref_seat[n] = k; before_blocked[n] = cand->hits_blocked;
+            ++n;
+        }
+        struct rvn_combatant *npc = nearest_enemy_from(chars, combatants, combatant_count, attacker, 192);
+        if (npc) {
+            uint32_t j = 1u;
+            while (j < n && refs[j] != npc) ++j;
+            if (j == n) {
+                refs[n] = npc; ref_seat[n] = UINT8_MAX; before_blocked[n] = npc->hits_blocked;
+                ++n;
+            }
+        }
+        for (uint32_t j = 1u; j < n; ++j) {
+            pair[j] = *refs[j];
+            pair[j].last_attacker_idx = -1;
+            pair[j].poison_ticks = 0;
+            if (pair[j].state != RVN_COMBAT_BLOCK) {
+                pair[j].state = RVN_COMBAT_IDLE;
+                pair[j].hold_block = 0;
+            }
+        }
+        rvn_combat_step(pair, n, rules, chars, rng, 1);
+        *attacker = pair[0];
+        for (uint32_t j = 1u; j < n; ++j) {
+            if (pair[j].last_attacker_idx != 0 && pair[j].hits_blocked <= before_blocked[j]) continue;
+            struct rvn_combatant *target = refs[j];
+            int32_t old_hp = target->hp;
+            target->hp = pair[j].hp;
+            target->hits_blocked = pair[j].hits_blocked;
+            target->last_attacker_idx = pair[j].last_attacker_idx;
+            target->last_hit_fatal = pair[j].last_hit_fatal;
+            if (pair[j].poison_ticks > 0) {
+                int64_t poison = (int64_t)target->poison_ticks + pair[j].poison_ticks;
+                target->poison_ticks = poison > INT32_MAX ? INT32_MAX : (int32_t)poison;
+                target->poison_attacker_idx = (seat == 0) ? 0 : (int32_t)(combatant_count + (seat - 1u));
+            }
+            if (pair[j].hp == 0 || pair[j].state == RVN_COMBAT_IMPACT) {
+                target->state = pair[j].state;
+                target->state_tick = pair[j].state_tick;
+                target->state_duration = pair[j].state_duration;
+                target->combo_step = pair[j].combo_step;
+                target->anim_frame = pair[j].anim_frame;
+                memcpy(target->anim_state, pair[j].anim_state, sizeof target->anim_state);
+                target->knockback_dx = pair[j].knockback_dx;
+                target->knockback_dy = pair[j].knockback_dy;
+                target->knockback_ticks = pair[j].knockback_ticks;
+            }
+            if (ref_seat[j] != UINT8_MAX) {
+                if (pair[j].last_attacker_idx == 0 && old_hp > 0 && target->hp == 0)
+                    record_versus_kill(rt, seat, ref_seat[j], target);
+                sync_coop_stats(&rt->coop.seats[ref_seat[j]], target);
+            }
+        }
+    } else if (attacker->state == RVN_COMBAT_WINDUP && combatants && combatant_count > 1) {
         struct rvn_combatant *target =
             nearest_enemy_from(chars, combatants, combatant_count, attacker, 192);
         struct rvn_combatant pair[2] = {
@@ -2187,7 +2983,7 @@ static void step_coop_combat(struct rvn_app_runtime *rt, uint8_t seat,
         };
         uint32_t before_hits = attacker->hits_landed;
         uint32_t before_blocked = target ? target->hits_blocked : 0;
-        rvn_combat_step(pair, target ? 2u : 1u, NULL, chars, rng, 0);
+        rvn_combat_step(pair, target ? 2u : 1u, rules, chars, rng, 0);
         *attacker = pair[0];
         int landed = attacker->hits_landed > before_hits;
         if (target && (landed || pair[1].hits_blocked > before_blocked))
@@ -2203,7 +2999,15 @@ static void step_coop_combat(struct rvn_app_runtime *rt, uint8_t seat,
             ++rt->total_procs;
         }
     } else {
-        rvn_combat_step(attacker, 1u, NULL, chars, rng, 0);
+        rvn_combat_step(attacker, 1u, rules, chars, rng, 0);
+    }
+    if (rt->versus_pking != RVN_MP_PK_NONE && self_hp_before > 0 && attacker->hp == 0 &&
+        attacker->poison_attacker_idx >= 0) {
+        uint32_t killer_seat = attacker->poison_attacker_idx == 0 ? 0u :
+            (combatant_count > 0 && attacker->poison_attacker_idx >= (int32_t)combatant_count ?
+             (uint32_t)(attacker->poison_attacker_idx - (int32_t)combatant_count + 1) : UINT32_MAX);
+        if (killer_seat < versus_seat_count(rt) && killer_seat != seat)
+            record_versus_kill(rt, (uint8_t)killer_seat, seat, attacker);
     }
     sync_coop_stats(&rt->coop.seats[seat], attacker);
 }
@@ -2244,6 +3048,11 @@ void rvn_app_runtime_step_combat(struct rvn_app_runtime *rt, uint64_t tick_index
                                  const struct rvn_char_catalog *chars,
                                  struct rvn_rng *rng)
 {
+    if (rt && rules) {
+        rt->last_combat_rules = *rules;
+        rt->has_last_combat_rules = 1u;
+    }
+    sync_versus_p1(rt, combatants, combatant_count, chars);
     if (!combatants || combatant_count == 0)
         return;
     int32_t hp_snap[64];
@@ -2274,6 +3083,16 @@ void rvn_app_runtime_step_combat(struct rvn_app_runtime *rt, uint64_t tick_index
     struct rvn_combatant *scratch = rt->combat_scratch;
     memcpy(scratch, combatants, (size_t)combatant_count * sizeof *scratch);
     uint32_t before_hits[RVN_ENDLESS_MAX_SEATS] = {0};
+    int32_t seat_hp[RVN_ENDLESS_MAX_SEATS] = {0};
+    const int allow_pvp = rt->versus_pking != RVN_MP_PK_NONE ? 2 : 0;
+    scratch[0].pvp_opt_in = (rt->versus_pking == RVN_MP_PK_ALL ||
+        (rt->versus_pking == RVN_MP_PK_SELECTABLE && rt->mp_active &&
+         rt->mp.chars[0].pk_opt_in)) ? 1u : 0u;
+    for (uint8_t s = 0; s < rt->cfg.coop_seats; ++s) {
+        struct rvn_combatant *a = seat_combatant(rt, s, combatants, combatant_count);
+        seat_hp[s] = a->hp;
+        before_hits[s] = a->hits_landed;
+    }
     int64_t damaged_idx[RVN_ENDLESS_MAX_SEATS];
     for (uint8_t s = 0; s < RVN_ENDLESS_MAX_SEATS; ++s)
         damaged_idx[s] = -1;
@@ -2287,6 +3106,11 @@ void rvn_app_runtime_step_combat(struct rvn_app_runtime *rt, uint64_t tick_index
         before_hits[s] = actor->hits_landed;
         struct rvn_combatant *entry = &scratch[combatant_count + (s - 1u)];
         *entry = *actor;
+        entry->pvp_opt_in = 0u;
+        if (s < versus_seat_count(rt) && (rt->versus_pking == RVN_MP_PK_ALL ||
+            (rt->versus_pking == RVN_MP_PK_SELECTABLE && rt->mp_active &&
+             rt->mp.chars[s].pk_opt_in)))
+            entry->pvp_opt_in = 1u;
         if (!rt->coop.seats[s].active ||
             (rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[s].hc_dead)) {
             entry->hp = 0;
@@ -2294,7 +3118,7 @@ void rvn_app_runtime_step_combat(struct rvn_app_runtime *rt, uint64_t tick_index
         }
     }
 
-    rvn_combat_step(scratch, total, rules, chars, rng, 0);
+    rvn_combat_step(scratch, total, rules, chars, rng, allow_pvp);
 
     for (uint8_t s = 1; s < rt->cfg.coop_seats; ++s) {
         const struct rvn_combatant *actor = &scratch[combatant_count + (s - 1u)];
@@ -2345,6 +3169,26 @@ void rvn_app_runtime_step_combat(struct rvn_app_runtime *rt, uint64_t tick_index
             }
         }
         sync_coop_stats(&rt->coop.seats[s], actor);
+    }
+    if (allow_pvp) {
+        for (uint8_t v = 0; v < versus_seat_count(rt); ++v) {
+            struct rvn_combatant *victim = seat_combatant(rt, v, combatants, combatant_count);
+            if (seat_hp[v] <= 0 || victim->hp != 0) continue;
+            uint8_t killer = UINT8_MAX;
+            if (victim->last_attacker_idx == 0)
+                killer = 0;
+            else if (victim->last_attacker_idx >= 0 &&
+                     (uint32_t)victim->last_attacker_idx >= combatant_count &&
+                     (uint32_t)victim->last_attacker_idx < total)
+                killer = (uint8_t)((uint32_t)victim->last_attacker_idx - combatant_count + 1u);
+            if (killer != UINT8_MAX &&
+                (runtime_pvp_pair_allowed(rt, killer, v) ||
+                 (killer != v && killer < versus_seat_count(rt) &&
+                  rt->versus_pking != RVN_MP_PK_NONE &&
+                  victim->last_attacker_idx == victim->poison_attacker_idx)))
+                record_versus_kill(rt, killer, v, victim);
+            sync_coop_stats(&rt->coop.seats[v], victim);
+        }
     }
     rt->last_combat_step_tick = tick_index;
     for (uint32_t i = 0; rt && i < snap_n; ++i) {
@@ -2420,6 +3264,18 @@ void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
     reap_inactive_music(rt);
     if (chars_opt)
         rt->char_catalog = chars_opt;
+    sync_versus_p1(rt, combatants, combatant_count, rt->char_catalog);
+    if (rt->mp_active && rt->versus_p1_nav_sync_pending && nav_opt) {
+        *nav_opt = rt->coop.seats[0].nav;
+        if (combatants && combatant_count > 0) {
+            combatants[0].x = nav_opt->walker.x;
+            combatants[0].y = nav_opt->walker.y;
+            combatants[0].z = nav_opt->walker.z;
+            combatants[0].facing = nav_opt->facing;
+        }
+        rt->versus_p1_nav_sync_pending = 0u;
+    }
+    if (nav_opt) { rt->live_spawn_nav = *nav_opt; rt->has_live_spawn = 1u; }
     retry_pending_hardcore_deaths(rt);
     if (intro_visible(rt)) {
         tick_movie(rt);
@@ -2532,7 +3388,7 @@ void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
             int controlled = mx != 0 || my != 0;
             int clear_formation_goal = 0;
             int32_t speed = 5;
-            if (!controlled) {
+            if (!controlled && rt->versus_pking == RVN_MP_PK_NONE) {
                 const uint32_t idx = (s - 1u) % 3u;
                 const int32_t gx = offset_coord(nav_opt->walker.x, flank[idx][0]);
                 const int32_t gy = offset_coord(nav_opt->walker.y, flank[idx][1]);
@@ -2551,7 +3407,8 @@ void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
                     nav->anim_tick = 0u;
                 }
             }
-            rvn_coop_world_step_seat(&rt->coop, wm_opt, s, mx, my, speed);
+            if (mx || my || nav->has_goal || rt->versus_pking == RVN_MP_PK_NONE)
+                rvn_coop_world_step_seat(&rt->coop, wm_opt, s, mx, my, speed);
             if (clear_formation_goal)
                 rvn_nav_clear_goal(nav);
         }
@@ -2566,6 +3423,63 @@ void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
             if (rt->last_combat_step_tick != tick_index && rt->coop.seats[s].active &&
                 !(rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[s].hc_dead))
                 step_coop_combat(rt, s, combatants, combatant_count, chars, rng);
+        }
+    }
+
+    if (rt->coop_active && rt->mp_active) {
+        if (rt->mp_active) rt->mp.coop = rt->coop;
+        for (uint8_t s = 0; s < versus_seat_count(rt); ++s) {
+            if (rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[s].hc_dead) continue;
+            struct rvn_coop_seat *cs = &rt->coop.seats[s];
+            struct rvn_combatant *a = seat_combatant(rt, s, combatants, combatant_count);
+            if (cs->alive && (!a || a->hp > 0)) {
+                rt->seat_respawn_ticks[s] = 0u;
+                rt->seat_pvp_ko_mask &= (uint8_t)~(1u << s);
+                continue;
+            }
+            if (rt->seat_respawn_ticks[s] == 0u) {
+                if (rt->versus_pking == RVN_MP_PK_ALL) {
+                    rt->seat_respawn_ticks[s] = 90u;
+                    cs->alive = 0;
+                }
+                continue;
+            }
+            if (rt->seat_respawn_ticks[s] > 1u) { --rt->seat_respawn_ticks[s]; continue; }
+            if (!wm_opt) continue;
+            rt->seat_respawn_ticks[s] = 0u;
+            if (rt->mp_active && rvn_mp_respawn_seat(&rt->mp, wm_opt, s,
+                    rt->mp.opts.res_penalty == RVN_MP_RES_ATPARTY) == 0) {
+                rt->coop = rt->mp.coop;
+                cs = &rt->coop.seats[s];
+            } else {
+                struct rvn_nav_actor probe;
+                int spawned = rvn_nav_spawn(&probe, wm_opt, cs->nav.level, cs->nav.walker.x,
+                                            cs->nav.walker.y, cs->nav.walker.z, 1) == RVN_WALK_OK ||
+                              rvn_nav_spawn(&probe, wm_opt, cs->nav.level, cs->nav.walker.x,
+                                            cs->nav.walker.y, cs->nav.walker.z, 0) == RVN_WALK_OK;
+                if (!spawned) {
+                    cs->alive = 0;
+                    rt->seat_respawn_ticks[s] = 1u;
+                    continue;
+                }
+                cs->nav.walker = probe.walker;
+                cs->alive = 1;
+                cs->hp = cs->max_hp > 0 ? cs->max_hp : 100;
+                cs->mana = cs->max_mana;
+                cs->stamina = cs->max_stamina;
+            }
+            rt->seat_pvp_ko_mask &= (uint8_t)~(1u << s);
+            if (a) {
+                a->poison_ticks = 0; a->poison_attacker_idx = -1; a->last_attacker_idx = -1;
+                a->paralyze_ticks = 0; a->iced_ticks = 0;
+                a->hp = cs->hp; a->max_hp = cs->max_hp;
+                a->mana = cs->mana; a->max_mana = cs->max_mana;
+                a->stamina = cs->stamina; a->max_stamina = cs->max_stamina;
+                a->x = cs->nav.walker.x; a->y = cs->nav.walker.y; a->z = cs->nav.walker.z;
+                a->facing = cs->nav.facing; a->state = RVN_COMBAT_IDLE;
+            }
+            if (s == 0 && nav_opt) *nav_opt = cs->nav;
+            if (rt->mp_active) rt->mp.coop = rt->coop;
         }
     }
 
@@ -2645,6 +3559,29 @@ void rvn_app_runtime_apply_overlays(const struct rvn_app_runtime *rt,
     }
 }
 
+int rvn_app_runtime_versus_set_pk_opt_in(struct rvn_app_runtime *rt, uint8_t seat, int opt_in)
+{
+    if (!rt || !rt->mp_active || seat >= versus_seat_count(rt))
+        return -1;
+    rt->mp.chars[seat].pk_opt_in = opt_in ? 1u : 0u;
+    if (opt_in) rt->screen.mp_duel_opt_in_mask |= (uint8_t)(1u << seat);
+    else rt->screen.mp_duel_opt_in_mask &= (uint8_t)~(1u << seat);
+    snprintf(rt->toast, sizeof rt->toast, "P%u DUEL: %s", (unsigned)seat + 1u,
+             opt_in ? "ON" : "OFF");
+    rt->toast_ticks = 45u;
+    rt->runtime_digest = rvn_app_runtime_digest(rt);
+    return 0;
+}
+
+int rvn_app_runtime_versus_loot_corpse(struct rvn_app_runtime *rt, uint8_t looter_seat,
+                                       uint8_t dead_seat)
+{
+    if (!rt || !rt->mp_active)
+        return -1;
+    rt->mp.coop = rt->coop;
+    return rvn_mp_loot_corpse(&rt->mp, looter_seat, dead_seat);
+}
+
 void rvn_app_runtime_draw_ui(const struct rvn_app_runtime *rt, struct rvn_frame *fb,
                              const struct rvn_ui_font *font_opt, uint32_t vw, uint32_t vh)
 {
@@ -2691,6 +3628,24 @@ void rvn_app_runtime_draw_ui(const struct rvn_app_runtime *rt, struct rvn_frame 
 
     if (rt->coop_active && font_opt)
         rvn_ui_draw_coop_hud(fb, font_opt, &rt->coop);
+    if (rt->coop_active && rt->versus_pking != RVN_MP_PK_NONE && font_opt) {
+        char status[160] = "VERSUS ";
+        size_t used = strlen(status);
+        uint32_t width = 0;
+        for (uint32_t s = 0; s < versus_seat_count(rt); ++s) {
+            int n = snprintf(status + used, sizeof status - used, "%sP%u%s:%u/%u",
+                             s ? " " : "", (unsigned)(s + 1u),
+                             rt->versus_pking == RVN_MP_PK_SELECTABLE && rt->mp_active &&
+                                 rt->mp.chars[s].pk_opt_in ? "*" : "",
+                             (unsigned)rt->seat_kills[s], (unsigned)rt->seat_deaths[s]);
+            if (n < 0 || (size_t)n >= sizeof status - used)
+                break;
+            used += (size_t)n;
+        }
+        rvn_ui_measure_text(font_opt, status, &width, NULL);
+        rvn_ui_draw_rect(fb, 8, 8, (int32_t)(width + 12u), 20, 16, 20, 32, 224);
+        rvn_ui_draw_text(fb, font_opt, 14, 11, 236, 222, 174, status);
+    }
     if (rt->endless_ready && font_opt) {
         static const char *const tiers[] = {"Normal", "Nightmare", "Hell"};
         unsigned tier = rt->session.ascension_tier;
@@ -3854,33 +4809,511 @@ cleanup:
     return alive;
 }
 
-int rvn_app_runtime_export_retail_sav(const struct rvn_app_runtime *rt, const char *path)
+int rvn_app_runtime_export_retail_sav_live(const struct rvn_app_runtime *rt,
+    const struct rvn_combatant *actors, uint32_t count, const struct rvn_nav_actor *nav,
+    const char *path)
 {
-    if (!rt || !rt->campaign || !path || !*path) return -1;
+    if (!rt || rt->mp_active || !rt->campaign || !path || !*path) return -1;
     struct rvn_sav sav;
     rvn_sav_init(&sav);
-    sav.version = RVN_SAVE_VERSION;
-    int ok = snprintf(sav.module_name, sizeof sav.module_name, "%s",
-                      rt->campaign->module_name) < (int)sizeof sav.module_name &&
-        rvn_script_vm_export_sav(&rt->campaign->vm, &sav) == RVN_SCRIPT_OK &&
-        rvn_persist_sav_save_file(path, &sav) == RVN_PERSIST_OK;
+    if (rvn_campaign_export_sav(rt->campaign, &sav) != RVN_CAMPAIGN_OK) return -1;
+    if (nav && rvn_sav_player_set_pose(&sav, nav->level, nav->walker.x, nav->walker.y,
+            nav->walker.z, (uint16_t)(((unsigned)nav->facing * 32u) & 255u)) == 0) {
+        rvn_sav_free(&sav); return -1;
+    }
+    if (actors && count) {
+        rvn_sav_player_set_stat(&sav, "HLT", actors->hp);
+        rvn_sav_player_set_stat(&sav, "MAN", actors->mana);
+        rvn_sav_player_set_stat(&sav, "FAT", actors->stamina);
+    }
+    int ok = rvn_persist_sav_save_file(path, &sav) == RVN_PERSIST_OK;
     rvn_sav_free(&sav);
     return ok ? 0 : -1;
 }
 
-int rvn_app_runtime_import_retail_sav(struct rvn_app_runtime *rt, const char *path)
+int rvn_app_runtime_export_retail_sav(const struct rvn_app_runtime *rt, const char *path)
 {
-    if (!rt || !rt->campaign || !path || !*path) return -1;
+    return rvn_app_runtime_export_retail_sav_live(rt, NULL, 0, NULL, path);
+}
+
+int rvn_app_runtime_export_retail_chr_live(const struct rvn_app_runtime *rt,
+    const struct rvn_combatant *actors, uint32_t count, const struct rvn_nav_actor *nav,
+    const char *path)
+{
+    if (!rt || (!rt->mp_active && !rt->campaign) || !path || !*path) return -1;
+    struct rvn_chr chr;
+    rvn_chr_init(&chr);
+    if (rt->mp_active) {
+        const struct rvn_chr *tmpl = rt->mp_chr_template_valid[0] ? &rt->mp_chr_templates[0] : NULL;
+        if (rvn_mp_char_to_chr(&rt->mp.chars[0], tmpl, &chr) != 0) return -1;
+    } else if (rvn_campaign_export_chr(rt->campaign, &chr) != RVN_CAMPAIGN_OK) return -1;
+    const struct rvn_nav_actor *pose =
+        (rt->mp_active && rt->coop_active && (rt->versus_p1_nav_sync_pending || !nav)) ?
+        &rt->coop.seats[0].nav : nav;
+    if (pose && rvn_chr_set_pose(&chr, pose->level, pose->walker.x, pose->walker.y,
+            pose->walker.z, (uint16_t)(((unsigned)pose->facing * 32u) & 255u)) == 0) {
+        rvn_chr_free(&chr); return -1;
+    }
+    if (actors && count && (!rt->mp_active || !rt->versus_p1_sync_pending)) {
+        rvn_chr_set_stat(&chr, "HLT", actors->hp);
+        rvn_chr_set_stat(&chr, "MAN", actors->mana);
+        rvn_chr_set_stat(&chr, "FAT", actors->stamina);
+    } else if (rt->mp_active && rt->coop_active) {
+        rvn_chr_set_stat(&chr, "HLT", rt->coop.seats[0].hp);
+        rvn_chr_set_stat(&chr, "MAN", rt->coop.seats[0].mana);
+        rvn_chr_set_stat(&chr, "FAT", rt->coop.seats[0].stamina);
+    }
+    int ok = rvn_persist_chr_save_file(path, &chr) == RVN_PERSIST_OK;
+    rvn_chr_free(&chr);
+    return ok ? 0 : -1;
+}
+
+int rvn_app_runtime_export_retail_chr(const struct rvn_app_runtime *rt, const char *path)
+{
+    return rvn_app_runtime_export_retail_chr_live(rt, NULL, 0, NULL, path);
+}
+
+static void sync_retail_player(struct rvn_app_runtime *rt, struct rvn_combatant *actors,
+                               uint32_t count, struct rvn_nav_actor *nav, int move)
+{
+    struct rvn_campaign *c = rt->campaign;
+    rt->versus_p1_sync_pending = 0u;
+    rt->versus_p1_nav_sync_pending = 0u;
+    if (nav && move) {
+        nav->level = c->level_id;
+        nav->walker.x = c->hero.x;
+        nav->walker.y = c->hero.y;
+        nav->walker.z = c->hero.z;
+        nav->facing = c->hero.facing;
+        nav->moving = nav->anim_tick = 0;
+        nav->target_entity = RVN_NAV_TARGET_NONE;
+        rvn_nav_clear_goal(nav);
+    }
+    if (move && rt->coop_active) {
+        struct rvn_nav_actor *seat_nav = &rt->coop.seats[0].nav;
+        if (nav) *seat_nav = *nav;
+        else {
+            seat_nav->level = c->level_id;
+            seat_nav->walker.x = c->hero.x;
+            seat_nav->walker.y = c->hero.y;
+            seat_nav->walker.z = c->hero.z;
+            seat_nav->facing = c->hero.facing;
+            seat_nav->moving = seat_nav->anim_tick = 0;
+            seat_nav->target_entity = RVN_NAV_TARGET_NONE;
+            rvn_nav_clear_goal(seat_nav);
+        }
+        if (!actors || !count) rvn_coop_world_policy(&rt->coop);
+    }
+    if (actors && count) {
+        struct rvn_combatant hero = c->hero;
+        struct rvn_inventory inv = c->inv;
+        int mapped_char = 0;
+        if (hero.char_idx >= 0) {
+            if (rt->char_catalog && rt->char_catalog != &c->chars) {
+                if ((uint32_t)hero.char_idx < c->chars.char_count) {
+                    int32_t idx = rvn_char_catalog_index(rt->char_catalog, c->chars.chars[hero.char_idx].name);
+                    if (idx >= 0) { hero.char_idx = idx; mapped_char = 1; }
+                }
+            } else mapped_char = 1;
+        }
+        rvn_char_sheet_apply_to_combatant(&c->sheet, &c->prog_rules, &c->combat_rules, &hero);
+        rvn_inv_sync_equipment(&inv, &c->items, &hero);
+        hero.hp = c->hero.hp; hero.max_hp = c->hero.max_hp;
+        hero.mana = c->hero.mana; hero.max_mana = c->hero.max_mana;
+        hero.stamina = c->hero.stamina; hero.max_stamina = c->hero.max_stamina;
+        hero.world_entity = actors->world_entity;
+        if (!move) {
+            if (nav) {
+                hero.x = nav->walker.x; hero.y = nav->walker.y; hero.z = nav->walker.z;
+                hero.facing = nav->facing;
+            } else {
+                hero.x = actors->x; hero.y = actors->y; hero.z = actors->z;
+                hero.facing = actors->facing;
+            }
+        }
+        restore_combatant(actors, &hero);
+        if (mapped_char) actors[0].char_idx = hero.char_idx;
+        if (rt->coop_active) {
+            rt->coop_combatants[0] = *actors;
+            sync_coop_stats(&rt->coop.seats[0], actors);
+            rvn_coop_world_policy(&rt->coop);
+            if (rt->mp_active) rt->mp.coop = rt->coop;
+        }
+        sync_combatant_hp(rt, actors, count);
+    } else if (rt->coop_active) {
+        rt->coop_combatants[0] = c->hero;
+        sync_coop_stats(&rt->coop.seats[0], &c->hero);
+        rvn_coop_world_policy(&rt->coop);
+        if (rt->mp_active) rt->mp.coop = rt->coop;
+    }
+    advance_campaign_gen(rt);
+    rt->runtime_digest = rvn_app_runtime_digest(rt);
+}
+
+static int validate_live_sav_pose(const struct rvn_walkmap *wm, int32_t level,
+                                  int32_t *x, int32_t *y, int32_t *z)
+{
+    struct rvn_nav_actor probe;
+    if (rvn_nav_spawn(&probe, wm, level, *x, *y, *z, 1) == RVN_WALK_OK ||
+        rvn_nav_spawn(&probe, wm, level, *x, *y, *z, 0) == RVN_WALK_OK) {
+        *x = probe.walker.x; *y = probe.walker.y; *z = probe.walker.z;
+        return 1;
+    }
+    for (int r = 1; r <= 8; ++r) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (abs(dx) != r && abs(dy) != r) continue;
+                int64_t tx = (int64_t)*x + dx * RVN_WALK_CELL_SIZE;
+                int64_t ty = (int64_t)*y + dy * RVN_WALK_CELL_SIZE;
+                if (tx < INT32_MIN || tx > INT32_MAX || ty < INT32_MIN || ty > INT32_MAX)
+                    continue;
+                if (rvn_nav_spawn(&probe, wm, level, (int32_t)tx, (int32_t)ty, *z, 0) == RVN_WALK_OK) {
+                    *x = probe.walker.x; *y = probe.walker.y; *z = probe.walker.z;
+                    return 1;
+                }
+            }
+        }
+    }
+    if (!wm->sectors || wm->sector_count > RVN_WALK_MAX_SECTORS) return 0;
+    long double best = -1;
+    struct rvn_nav_actor nearest = {0};
+    for (uint32_t s = 0; s < wm->sector_count; ++s) {
+        const struct rvn_walk_sector *sector = &wm->sectors[s];
+        if (!sector->cells) continue;
+        for (uint32_t cy = 0; cy < RVN_WALK_SECTOR_CELLS; ++cy) {
+            for (uint32_t cx = 0; cx < RVN_WALK_SECTOR_CELLS; ++cx) {
+                int16_t cell = sector->cells[cy * RVN_WALK_SECTOR_CELLS + cx];
+                if (cell == RVN_WALK_VOID || cell == RVN_WALK_BLOCKED) continue;
+                int64_t tx = ((int64_t)sector->sx * RVN_WALK_SECTOR_CELLS + cx) * RVN_WALK_CELL_SIZE + RVN_WALK_CELL_SIZE / 2;
+                int64_t ty = ((int64_t)sector->sy * RVN_WALK_SECTOR_CELLS + cy) * RVN_WALK_CELL_SIZE + RVN_WALK_CELL_SIZE / 2;
+                if (tx < INT32_MIN || tx > INT32_MAX || ty < INT32_MIN || ty > INT32_MAX) continue;
+                long double dx = (long double)tx - *x, dy = (long double)ty - *y;
+                long double dist = dx * dx + dy * dy;
+                if ((best < 0 || dist < best) &&
+                    rvn_nav_spawn(&probe, wm, level, (int32_t)tx, (int32_t)ty, *z, 0) == RVN_WALK_OK) {
+                    best = dist;
+                    nearest = probe;
+                }
+            }
+        }
+    }
+    if (best < 0) return 0;
+    *x = nearest.walker.x; *y = nearest.walker.y; *z = nearest.walker.z;
+    return 1;
+}
+
+static void sync_campaign_active_cube(struct rvn_campaign *c)
+{
+    size_t idx = 0;
+    c->active_cube_valid = rvn_script_bank_find_cube(
+        &c->scripts, NULL, c->hero.x, c->hero.y, c->hero.z, 0, &idx) != NULL;
+    c->active_cube_index = (uint32_t)idx;
+}
+
+int rvn_app_runtime_import_retail_sav_live(struct rvn_app_runtime *rt, struct rvn_world *world,
+    struct rvn_walkmap *wm, const struct rvn_catalog *cat, struct rvn_combatant *actors,
+    uint32_t count, struct rvn_nav_actor *nav, const char *path)
+{
+    if (!rt || rt->mp_active || !rt->campaign || !path || !*path) return -1;
     struct rvn_sav sav;
     rvn_sav_init(&sav);
-    int ok = rvn_persist_sav_load_file(path, &sav) == RVN_PERSIST_OK &&
-        (!sav.module_name[0] || !rt->campaign->module_name[0] ||
-         strcasecmp(sav.module_name, rt->campaign->module_name) == 0) &&
-        rvn_script_vm_import_sav(&rt->campaign->vm, &sav) == RVN_SCRIPT_OK;
+    if (rvn_persist_sav_load_file(path, &sav) != RVN_PERSIST_OK) return -1;
+    struct rvn_world next;
+    struct rvn_walkmap walk;
+    rvn_world_init(&next);
+    rvn_walkmap_init(&walk);
+    /* Inspect the same embedded player the campaign will import, before committing either. */
+    struct rvn_sav_player_info p;
+    int has_player = rvn_sav_inspect_player(&sav, &p);
+    int32_t level = has_player ? p.level_id :
+        (world ? world->level : (rt->coop_active ? rt->coop.seats[0].nav.level :
+         (rt->has_live_spawn ? rt->live_spawn_nav.level : rt->campaign->level_id)));
+    int32_t px = has_player ? p.x : 0, py = has_player ? p.y : 0, pz = has_player ? p.z : 0;
+    const char *dir = rt->cfg.data_dir;
+    int change = world && wm && cat && dir && *dir && level != world->level;
+    if (!world && (rt->has_live_spawn || rt->coop_active)) {
+        int32_t live_level = rt->coop_active ? rt->coop.seats[0].nav.level : rt->live_spawn_nav.level;
+        if (level != live_level) {
+            rvn_sav_free(&sav);
+            return -1;
+        }
+    }
+    if (world && level != world->level && !change) {
+        rvn_sav_free(&sav);
+        return -1;
+    }
+    const struct rvn_walkmap *target_wm = change ? &walk : (wm ? wm : rt->live_walkmap);
+    struct rvn_coop_world next_coop;
+    if (change && rt->coop_active && !has_player) {
+        px = rt->coop.seats[0].nav.walker.x;
+        py = rt->coop.seats[0].nav.walker.y;
+        pz = rt->coop.seats[0].nav.walker.z;
+    }
+    struct rvn_combatant *next_roster = change ? calloc(1, sizeof *next_roster) : NULL;
+    if (change && !next_roster) {
+        rvn_walkmap_free(&walk);
+        rvn_world_free(&next);
+        rvn_sav_free(&sav);
+        return -1;
+    }
+    if ((change && (rvn_world_load_dir(dir, level, &next) != RVN_WORLD_OK ||
+                    rvn_walkmap_build_dir(dir, &next, cat, &walk) != RVN_WALK_OK)) ||
+        (target_wm && ((has_player && (nav || rt->coop_active || (actors && count > 0))) ||
+                       (change && rt->coop_active && !has_player)) &&
+         !validate_live_sav_pose(target_wm, level, &px, &py, &pz)) ||
+        (change && rt->coop_active &&
+         rvn_coop_world_begin(&next_coop, target_wm, level, px, py, pz, seat_mask(rt),
+             rt->screen.viewport_w > 0 ? rt->screen.viewport_w : 640,
+             rt->screen.viewport_h > 0 ? rt->screen.viewport_h : 480, 16, 24) != 0) ||
+        rvn_campaign_import_sav(rt->campaign, &sav) != RVN_CAMPAIGN_OK) {
+        rvn_walkmap_free(&walk);
+        rvn_world_free(&next);
+        rvn_sav_free(&sav);
+        free(next_roster);
+        return -1;
+    }
+    if (target_wm && has_player && (nav || rt->coop_active || (actors && count > 0))) {
+        rt->campaign->hero.x = px; rt->campaign->hero.y = py; rt->campaign->hero.z = pz;
+        sync_campaign_active_cube(rt->campaign);
+    }
     rvn_sav_free(&sav);
+    if (change) {
+        rvn_walkmap_free(wm);
+        rvn_world_free(world);
+        *world = next;
+        *wm = walk;
+        if (rt->coop_active) {
+            for (uint8_t s = 1; s < rt->cfg.coop_seats; ++s) {
+                struct rvn_coop_seat *dst = &next_coop.seats[s];
+                const struct rvn_coop_seat *src = &rt->coop.seats[s];
+                dst->hp = src->hp; dst->max_hp = src->max_hp;
+                dst->mana = src->mana; dst->max_mana = src->max_mana;
+                dst->stamina = src->stamina; dst->max_stamina = src->max_stamina;
+                dst->alive = src->alive;
+            }
+            rt->coop = next_coop;
+            rvn_coop_world_policy(&rt->coop);
+            if (nav) *nav = rt->coop.seats[0].nav;
+            for (uint8_t s = 1; s < rt->cfg.coop_seats; ++s)
+                sync_coop_combatant_pose(rt, s);
+            if (rt->mp_active) rt->mp.coop = rt->coop;
+        }
+        rt->abyssal_installed = 0;
+        rt->tracked_npc_count = 0;
+        if (actors && count > 0) actors[0].world_entity = UINT32_MAX;
+        rt->campaign->hero.world_entity = UINT32_MAX;
+        if (actors && count > 1) {
+            for (uint32_t i = 1; i < count; ++i) {
+                actors[i].hp = 0;
+                actors[i].state = RVN_COMBAT_DEAD;
+                actors[i].world_entity = UINT32_MAX;
+            }
+        }
+        memset(rt->ai_valid, 0, sizeof rt->ai_valid);
+        track_world_npcs(rt, world, cat, rt->char_catalog);
+        if (actors && count > 1 && cat) {
+            const struct rvn_char_catalog *chars = rt->char_catalog && rt->char_catalog->chars ?
+                rt->char_catalog : (rt->campaign ? &rt->campaign->chars : NULL);
+            const struct rvn_combat_rules *rules = rt->has_last_combat_rules ?
+                &rt->last_combat_rules : (rt->campaign ? &rt->campaign->combat_rules : NULL);
+            struct rvn_combat_rules def_rules;
+            if (!rules) { rvn_combat_rules_defaults(&def_rules); rules = &def_rules; }
+            for (uint32_t i = 0; i < rt->tracked_npc_count; ++i) {
+                uint32_t idx = rt->npc_combatant_idx[i];
+                uint32_t ent_idx = rt->ai_placement_idx[i];
+                if (idx < 1u || idx >= count || ent_idx >= world->entity_count) continue;
+                const struct rvn_world_entity *ent = &world->entities[ent_idx];
+                const struct rvn_catalog_type *type = rvn_catalog_find_type(cat, ent->type_id);
+                const char *cname = type && type->name[0] ? type->name :
+                    (ent->name[0] ? ent->name : "NPC");
+                rvn_combatant_init(&actors[idx], rules, chars, cname, 1, 0);
+                actors[idx].x = ent->x; actors[idx].y = ent->y; actors[idx].z = ent->z;
+                actors[idx].world_entity = ent_idx;
+                if (rt->endless_ready) roll_npc_rarity(rt, i);
+            }
+        }
+    }
+    if (change && wm) rt->live_walkmap = wm;
+    if (has_player) {
+        struct rvn_combatant fallback_hero = {0};
+        fallback_hero.char_idx = -1;
+        fallback_hero.is_player = 1;
+        fallback_hero.world_entity = UINT32_MAX;
+        struct rvn_combatant *synced = (actors && count > 0) ? actors : &fallback_hero;
+        sync_retail_player(rt, change ? synced : actors, change ? 1u : count, nav, 1);
+        if (change) {
+            *next_roster = *synced;
+            free(rt->saved_roster);
+            rt->saved_roster = next_roster;
+            next_roster = NULL;
+            rt->saved_roster_count = 1;
+            rt->has_saved_roster = 1;
+        }
+        if (nav) {
+            rt->live_spawn_nav = *nav;
+            rt->has_live_spawn = 1u;
+        } else if (rt->has_live_spawn) {
+            rt->live_spawn_nav.level = rt->campaign->level_id;
+            rt->live_spawn_nav.walker.x = rt->campaign->hero.x;
+            rt->live_spawn_nav.walker.y = rt->campaign->hero.y;
+            rt->live_spawn_nav.walker.z = rt->campaign->hero.z;
+            rt->live_spawn_nav.facing = rt->campaign->hero.facing;
+        }
+    }
+    else {
+        advance_campaign_gen(rt);
+        rt->runtime_digest = rvn_app_runtime_digest(rt);
+    }
+    if (change && rt->coop_active && has_player) {
+        rvn_coop_world_policy(&rt->coop);
+        if (rt->mp_active) rt->mp.coop = rt->coop;
+        rt->runtime_digest = rvn_app_runtime_digest(rt);
+    }
+    free(next_roster);
+    return change ? 1 : 0;
+}
+
+int rvn_app_runtime_import_retail_sav(struct rvn_app_runtime *rt, const char *path)
+{
+    return rvn_app_runtime_import_retail_sav_live(rt, NULL, NULL, NULL, NULL, 0, NULL, path);
+}
+
+int rvn_app_runtime_import_retail_chr_live(struct rvn_app_runtime *rt,
+    struct rvn_combatant *actors, uint32_t count, struct rvn_nav_actor *nav, const char *path)
+{
+    if (!rt || (!rt->mp_active && !rt->campaign) || !path || !*path) return -1;
+    if (rt->mp_active) {
+        struct rvn_chr chr;
+        struct rvn_mp_char next_ch;
+        rvn_chr_init(&chr);
+        if (rvn_persist_chr_load_file(path, &chr) != RVN_PERSIST_OK ||
+            rvn_mp_char_from_chr(&next_ch, &chr) != 0) {
+            rvn_chr_free(&chr);
+            return -1;
+        }
+        const struct rvn_mp_char *prev = &rt->mp.chars[0];
+        next_ch.pk_opt_in = prev->pk_opt_in;
+        next_ch.kills = prev->kills;
+        next_ch.deaths = prev->deaths;
+        next_ch.corpse_present = prev->corpse_present;
+        next_ch.corpse_gold = prev->corpse_gold;
+        next_ch.corpse_x = prev->corpse_x;
+        next_ch.corpse_y = prev->corpse_y;
+        next_ch.corpse_z = prev->corpse_z;
+        next_ch.corpse_level = prev->corpse_level;
+        next_ch.host_validated = 1u;
+        rt->mp.chars[0] = next_ch;
+        rvn_chr_free(&rt->mp_chr_templates[0]);
+        rt->mp_chr_templates[0] = chr;
+        rt->mp_chr_template_valid[0] = 1u;
+        struct rvn_coop_seat *seat = &rt->coop.seats[0];
+        int64_t mhp = 25 + ((int64_t)(next_ch.level > 0 ? next_ch.level : 1) - 1) * 10 +
+            (next_ch.cons > 0 ? (int64_t)next_ch.cons * 2 : 0);
+        int64_t mmana = 25 + (next_ch.mind > 0 ? (int64_t)next_ch.mind * 2 : 0);
+        int64_t mstam = 75 + (next_ch.cons > 0 ? (int64_t)next_ch.cons * 2 : 0);
+        if (mhp < 25) mhp = 25;
+        if (mhp > INT32_MAX) mhp = INT32_MAX;
+        if (mmana < 25) mmana = 25;
+        if (mmana > INT32_MAX) mmana = INT32_MAX;
+        if (mstam < 75) mstam = 75;
+        if (mstam > INT32_MAX) mstam = INT32_MAX;
+        int32_t val, cur_hp, cur_mana, cur_stam;
+        int knocked_out = (!seat->alive || rt->seat_respawn_ticks[0] > 0u);
+        if (rvn_chr_find_stat(&rt->mp_chr_templates[0], "HLT", &val)) {
+            cur_hp = val >= 0 ? val : 0;
+            if (cur_hp > mhp) mhp = cur_hp;
+            seat->alive = cur_hp > 0 ? 1u : 0u;
+        } else cur_hp = seat->alive ? (int32_t)mhp : 0;
+        if (knocked_out) { seat->alive = 0u; cur_hp = 0; }
+        if (rvn_chr_find_stat(&rt->mp_chr_templates[0], "MAN", &val)) {
+            cur_mana = val >= 0 ? val : 0;
+            if (cur_mana > mmana) mmana = cur_mana;
+        } else cur_mana = (int32_t)mmana;
+        if (rvn_chr_find_stat(&rt->mp_chr_templates[0], "FAT", &val)) {
+            cur_stam = val >= 0 ? val : 0;
+            if (cur_stam > mstam) mstam = cur_stam;
+        } else cur_stam = (int32_t)mstam;
+        seat->max_hp = (int32_t)mhp; seat->hp = cur_hp;
+        seat->max_mana = (int32_t)mmana; seat->mana = cur_mana;
+        seat->max_stamina = (int32_t)mstam; seat->stamina = cur_stam;
+        if (!knocked_out && cur_hp == 0) {
+            rt->seat_respawn_ticks[0] = 90u;
+            rt->seat_pvp_ko_mask |= 1u;
+            rvn_coop_world_policy(&rt->coop);
+        }
+        struct rvn_combatant effects = (actors && count > 0) ? actors[0] : rt->coop_combatants[0];
+        apply_mp_char_to_combatant(&rt->coop_combatants[0], &next_ch, seat, rt->char_catalog,
+                                   rt->mp_chr_template_valid[0] ? &rt->mp_chr_templates[0] : NULL,
+                                   rt->campaign ? &rt->campaign->items : NULL);
+        if (actors && count > 0 && !rt->has_pre_versus_p1) {
+            rt->pre_versus_seats[0] = actors[0];
+            rt->has_pre_versus_p1 = 1u;
+        }
+        if (actors && count > 0)
+            apply_mp_char_to_combatant(&actors[0], &next_ch, seat, rt->char_catalog,
+                                       rt->mp_chr_template_valid[0] ? &rt->mp_chr_templates[0] : NULL,
+                                       rt->campaign ? &rt->campaign->items : NULL);
+        if (seat->alive) {
+            rt->coop_combatants[0].poison_ticks = effects.poison_ticks;
+            rt->coop_combatants[0].poison_attacker_idx = effects.poison_attacker_idx;
+            rt->coop_combatants[0].last_attacker_idx = effects.last_attacker_idx;
+            rt->coop_combatants[0].paralyze_ticks = effects.paralyze_ticks;
+            rt->coop_combatants[0].iced_ticks = effects.iced_ticks;
+            rt->coop_combatants[0].knockback_dx = effects.knockback_dx;
+            rt->coop_combatants[0].knockback_dy = effects.knockback_dy;
+            rt->coop_combatants[0].knockback_ticks = effects.knockback_ticks;
+            if (actors && count > 0) {
+                actors[0].poison_ticks = effects.poison_ticks;
+                actors[0].poison_attacker_idx = effects.poison_attacker_idx;
+                actors[0].last_attacker_idx = effects.last_attacker_idx;
+                actors[0].paralyze_ticks = effects.paralyze_ticks;
+                actors[0].iced_ticks = effects.iced_ticks;
+                actors[0].knockback_dx = effects.knockback_dx;
+                actors[0].knockback_dy = effects.knockback_dy;
+                actors[0].knockback_ticks = effects.knockback_ticks;
+            }
+        }
+        if (!seat->alive) {
+            rt->coop_combatants[0].hp = 0;
+            rt->coop_combatants[0].state = RVN_COMBAT_DEAD;
+            if (actors && count > 0) {
+                actors[0].hp = 0;
+                actors[0].state = RVN_COMBAT_DEAD;
+            }
+        }
+        rt->mp.coop = rt->coop;
+        rt->versus_p1_sync_pending = (actors && count > 0) ? 0u : 1u;
+        rt->versus_p1_preserve_effects = (actors && count > 0) ? 0u : 1u;
+        rt->runtime_digest = rvn_app_runtime_digest(rt);
+        return 0;
+    }
+    const struct rvn_nav_actor *prev_nav = nav ? nav :
+        (rt->coop_active ? &rt->coop.seats[0].nav :
+         (rt->has_live_spawn ? &rt->live_spawn_nav : NULL));
+    int32_t prev_level = prev_nav ? prev_nav->level : rt->campaign->level_id;
+    int32_t prev_x = prev_nav ? prev_nav->walker.x : rt->campaign->hero.x;
+    int32_t prev_y = prev_nav ? prev_nav->walker.y : rt->campaign->hero.y;
+    int32_t prev_z = prev_nav ? prev_nav->walker.z : rt->campaign->hero.z;
+    enum rvn_facing prev_facing = prev_nav ? prev_nav->facing : rt->campaign->hero.facing;
+    struct rvn_chr chr;
+    rvn_chr_init(&chr);
+    int ok = rvn_persist_chr_load_file(path, &chr) == RVN_PERSIST_OK &&
+             rvn_campaign_import_chr(rt->campaign, &chr) == RVN_CAMPAIGN_OK;
+    rvn_chr_free(&chr);
     if (!ok) return -1;
-    advance_campaign_gen(rt);
+    rt->campaign->level_id = prev_level;
+    rt->campaign->hero.x = prev_x;
+    rt->campaign->hero.y = prev_y;
+    rt->campaign->hero.z = prev_z;
+    rt->campaign->hero.facing = prev_facing;
+    sync_campaign_active_cube(rt->campaign);
+    sync_retail_player(rt, actors, count, nav, 0);
     return 0;
+}
+
+int rvn_app_runtime_import_retail_chr(struct rvn_app_runtime *rt, const char *path)
+{
+    return rvn_app_runtime_import_retail_chr_live(rt, NULL, 0, NULL, path);
 }
 
 int rvn_app_runtime_quick_load(struct rvn_app_runtime *rt,
@@ -4238,6 +5671,28 @@ uint64_t rvn_app_runtime_digest(const struct rvn_app_runtime *rt)
     rvn_hash_init(&hash);
     rvn_hash_u64(&hash, rvn_screen_digest(&rt->screen));
     rvn_hash_u64(&hash, rt->coop_active ? rvn_coop_world_digest(&rt->coop) : 0);
+    if (rt->versus_pking != RVN_MP_PK_NONE || rt->mp_active) {
+        rvn_hash_u32(&hash, rt->versus_pking);
+        rvn_hash_u32(&hash, rt->mp_active);
+        rvn_hash_u32(&hash, rt->seat_pvp_ko_mask);
+        for (uint8_t s = 0; s < RVN_MP_SEATS; ++s) {
+            rvn_hash_u32(&hash, rt->seat_kills[s]);
+            rvn_hash_u32(&hash, rt->seat_deaths[s]);
+            rvn_hash_u32(&hash, rt->seat_respawn_ticks[s]);
+        }
+        if (rt->mp_active) {
+            for (uint8_t s = 0; s < RVN_MP_SEATS; ++s) {
+                rvn_hash_u32(&hash, rt->mp.chars[s].pk_opt_in);
+                rvn_hash_u32(&hash, rt->mp.chars[s].gold);
+                rvn_hash_u32(&hash, rt->mp.chars[s].corpse_present);
+                rvn_hash_u32(&hash, rt->mp.chars[s].corpse_gold);
+                rvn_hash_u32(&hash, (uint32_t)rt->mp.chars[s].corpse_x);
+                rvn_hash_u32(&hash, (uint32_t)rt->mp.chars[s].corpse_y);
+                rvn_hash_u32(&hash, (uint32_t)rt->mp.chars[s].corpse_z);
+                rvn_hash_u32(&hash, (uint32_t)rt->mp.chars[s].corpse_level);
+            }
+        }
+    }
     if (rt->coop_active) {
         for (uint32_t s = 1; s < rt->cfg.coop_seats; ++s) {
             rvn_hash_u32(&hash, (uint32_t)rt->seat_move_x[s]);

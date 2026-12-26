@@ -215,6 +215,18 @@ static uint32_t entity_name_offset(const struct rvn_map_record *rec)
   return (rec->tag & 0xffffu) == 4u ? 2u : 0u;
 }
 
+static int record_owned_by_trailer(const struct rvn_map_sector *map, uint32_t record_idx)
+{
+  uint64_t pending = 0;
+  for (uint32_t i = 0; i < record_idx; ++i) {
+    if (map->records[i].has_trailer)
+      pending += map->records[i].trailer;
+    else if (pending > 0)
+      --pending;
+  }
+  return pending > 0;
+}
+
 static void decode_entity(const struct rvn_editor_sector *sec,
                           const struct rvn_map_record *rec,
                           struct rvn_editor_entity *out)
@@ -450,10 +462,19 @@ enum rvn_editor_err rvn_editor_duplicate_entity(
     int32_t dx, int32_t dy, int32_t dz, uint32_t *out_record_idx)
 {
   struct rvn_editor_entity ent;
+  if (!doc || sector_idx >= doc->sector_count)
+    return RVN_EDITOR_ERR_ARG;
+  if (doc->sectors[sector_idx].read_only)
+    return RVN_EDITOR_ERR_READONLY;
   enum rvn_editor_err err = rvn_editor_get_entity(doc, sector_idx, record_idx, &ent);
   if (err != RVN_EDITOR_OK)
     return err;
   if (!ent.editable)
+    return RVN_EDITOR_ERR_READONLY;
+  const struct rvn_editor_sector *sec = &doc->sectors[sector_idx];
+  const struct rvn_map_record *rec = &sec->map.records[record_idx];
+  if (rec->is_tombstone || rec->has_trailer ||
+      record_owned_by_trailer(&sec->map, record_idx))
     return RVN_EDITOR_ERR_READONLY;
   int64_t x = (int64_t)ent.x + dx;
   int64_t y = (int64_t)ent.y + dy;
@@ -461,9 +482,35 @@ enum rvn_editor_err rvn_editor_duplicate_entity(
   if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX ||
       z < INT32_MIN || z > INT32_MAX)
     return RVN_EDITOR_ERR_ARG;
-  return rvn_editor_place_entity(doc, sector_idx, ent.class_id, ent.type_id, ent.name,
-                                 ent.flags, (int32_t)x, (int32_t)y, (int32_t)z,
-                                 out_record_idx);
+  if (!entity_in_bounds(sec, (int32_t)x, (int32_t)y))
+    return RVN_EDITOR_ERR_ARG;
+  if (sec->map.record_count >= RVN_MAP_MAX_RECORDS ||
+      sec->map.header_count >= RVN_MAP_MAX_RECORDS ||
+      rec->body_len > RVN_MAP_MAX_BYTES ||
+      sec->map.blob_len > RVN_MAP_MAX_BYTES - rec->body_len ||
+      doc->next_local_id == UINT32_MAX)
+    return RVN_EDITOR_ERR_LIMIT;
+  struct rvn_editor_tx tx = {
+    .kind = RVN_ED_OP_PLACE, .sector_idx = sector_idx,
+    .record_idx = sec->map.record_count, .local_id = doc->next_local_id,
+    .saved_body_len = rec->body_len,
+    .saved_rec = {.tag = rec->tag, .seq = rec->seq, .aux = rec->aux,
+                  .raw_a = rec->raw_a, .raw_b = 0, .trailer = 0,
+                  .body_off = (uint32_t)sec->map.blob_len, .body_len = rec->body_len}
+  };
+  tx.saved_body = malloc(rec->body_len);
+  if (!tx.saved_body)
+    return RVN_EDITOR_ERR_OOM;
+  memcpy(tx.saved_body, sec->map.blob + rec->body_off, rec->body_len);
+  uint32_t off = entity_name_offset(rec);
+  write_entity_fields(tx.saved_body + off + 1u + tx.saved_body[off] + 4u,
+                      (int32_t)x, (int32_t)y, (int32_t)z);
+  err = commit_tx(doc, tx);
+  if (err == RVN_EDITOR_OK) {
+    ++doc->next_local_id;
+    if (out_record_idx) *out_record_idx = tx.record_idx;
+  }
+  return err;
 }
 
 enum rvn_editor_err rvn_editor_move_entity(struct rvn_editor_doc *doc, uint32_t sector_idx,
@@ -511,15 +558,21 @@ enum rvn_editor_err rvn_editor_set_flags(struct rvn_editor_doc *doc, uint32_t se
 enum rvn_editor_err rvn_editor_delete_entity(struct rvn_editor_doc *doc, uint32_t sector_idx,
                                              uint32_t record_idx)
 {
+  struct rvn_editor_entity ent;
   if (!doc || sector_idx >= doc->sector_count)
     return RVN_EDITOR_ERR_ARG;
-  const struct rvn_editor_sector *sec = &doc->sectors[sector_idx];
-  if (sec->read_only)
+  if (doc->sectors[sector_idx].read_only)
     return RVN_EDITOR_ERR_READONLY;
-  if (!has_record(doc, sector_idx, record_idx))
-    return RVN_EDITOR_ERR_ARG;
+  enum rvn_editor_err err = rvn_editor_get_entity(doc, sector_idx, record_idx, &ent);
+  if (err != RVN_EDITOR_OK)
+    return err;
+  if (!ent.editable)
+    return RVN_EDITOR_ERR_READONLY;
+  const struct rvn_editor_sector *sec = &doc->sectors[sector_idx];
   const struct rvn_map_record *rec = &sec->map.records[record_idx];
-  if (rec->is_tombstone || rec->has_trailer)
+  if (rec->is_tombstone || rec->has_trailer ||
+      record_owned_by_trailer(&sec->map, record_idx) || sec->map.header_count == 0u ||
+      (sec->map.header_count == 1u && sec->map.record_count > 1u))
     return RVN_EDITOR_ERR_READONLY;
   struct rvn_editor_tx tx = {
     .kind = RVN_ED_OP_DELETE, .sector_idx = sector_idx, .record_idx = record_idx,

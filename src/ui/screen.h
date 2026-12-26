@@ -52,6 +52,9 @@ struct rvn_screen_mgr {
     int8_t stick_latch;
     int8_t stick_latch_x;
     uint8_t text_target, mp_ruleset_idx, editor_playtest_requested;
+    uint8_t mp_duel_opt_in_mask;
+    uint8_t mp_start_requested;
+    uint8_t mp_player_name_edited;
     uint32_t text_len, text_cursor;
     char text_prompt[RVN_SCREEN_LABEL_CAP];
     char text_buf[RVN_SCREEN_TEXT_CAP];

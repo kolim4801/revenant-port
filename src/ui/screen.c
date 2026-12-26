@@ -2,6 +2,7 @@
 #include "ui/screen.h"
 #include "ui/ui.h"
 #include "render/render.h"
+#include "sim/mp.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -176,6 +177,7 @@ uint32_t rvn_screen_items(const struct rvn_screen_mgr *m, struct rvn_screen_item
     while (n < 10 && labels[id][n]) ++n;
     uint32_t dc = m->dialogue_choice_count <= 8u ? m->dialogue_choice_count : 8u;
     if (id == RVN_SCREEN_DIALOGUE && dc) n = dc;
+    if (id == RVN_SCREEN_MP_LOBBY && m->mp_ruleset_idx == 2u) n = 5;
     if (!out || !cap) return n;
 
     int32_t vw = m->viewport_w > 0 ? m->viewport_w : 640;
@@ -193,13 +195,35 @@ uint32_t rvn_screen_items(const struct rvn_screen_mgr *m, struct rvn_screen_item
     for (uint32_t i = 0; i < n && i < cap; ++i) {
         const char *label = id == RVN_SCREEN_DIALOGUE && dc
             ? m->dialogue_labels[i] : labels[id][i];
+        if (id == RVN_SCREEN_MP_LOBBY && i == 0)
+            label = m->mp_ruleset_idx == 1u ? "Start Versus" :
+                    m->mp_ruleset_idx == 2u ? "Start Duel" : "Start Co-op";
+        if (id == RVN_SCREEN_MP_LOBBY && i == 2)
+            label = m->mp_ruleset_idx == 1u ? "Ruleset: Versus" :
+                    m->mp_ruleset_idx == 2u ? "Ruleset: Duel/PK" : "Ruleset: Co-op";
+        if (id == RVN_SCREEN_MP_LOBBY && m->mp_ruleset_idx == 2u && i == 4) label = "Back";
         if (id == RVN_SCREEN_EDITOR && i == 0 && m->editor_viewport_active) label = "Menu Mode";
         if (id >= RVN_SCREEN_ENDLESS_SETUP) label = endless_item_label(m, id, i, label);
         out[i] = (struct rvn_screen_item){
             .rect = { (vw - w) / 2, y0 + (int32_t)i * step, w, h },
             .tag = i, .enabled = 1,
         };
-        if (id == RVN_SCREEN_OPTIONS)
+        if (id == RVN_SCREEN_MP_LOBBY && m->mp_ruleset_idx == 2u && i == 3u) {
+            copy_str(out[i].label, sizeof out[i].label, "Duel Opt-In: ");
+            if (!m->mp_duel_opt_in_mask) {
+                copy_str(out[i].label, sizeof out[i].label, "Duel Opt-In: None");
+            } else {
+                int first = 1;
+                /* Local multiplayer supports RVN_MP_SEATS (4) seats. */
+                for (unsigned s = 0; s < RVN_MP_SEATS; ++s) {
+                    if (!(m->mp_duel_opt_in_mask & (1u << s))) continue;
+                    size_t len = strlen(out[i].label);
+                    snprintf(out[i].label + len, sizeof out[i].label - len,
+                             "%sP%u", first ? "" : ",", s + 1u);
+                    first = 0;
+                }
+            }
+        } else if (id == RVN_SCREEN_OPTIONS)
             format_option_label(out[i].label, sizeof out[i].label, &m->opts, i, label);
         else
             copy_str(out[i].label, sizeof out[i].label, label);
@@ -243,9 +267,10 @@ static int close_text_entry(struct rvn_screen_mgr *m)
 static void commit_text_entry(struct rvn_screen_mgr *m)
 {
     if (m->text_len) {
-        if (m->text_target == 1)
+        if (m->text_target == 1) {
             copy_str(m->mp_player_name, sizeof m->mp_player_name, m->text_buf);
-        else if (m->text_target == 2)
+            m->mp_player_name_edited = 1u;
+        } else if (m->text_target == 2)
             copy_str(m->editor_save_name, sizeof m->editor_save_name, m->text_buf);
     }
     close_text_entry(m);
@@ -292,7 +317,7 @@ static int start_text_entry(struct rvn_screen_mgr *m, uint8_t target,
 
 static uint8_t step_vol(uint8_t v)
 { return v >= 100u ? 0u : (uint8_t)(v + 20u > 100u ? 100u : v + 20u); }
-static int activate_focused(struct rvn_screen_mgr *m)
+static int activate_focused(struct rvn_screen_mgr *m, uint8_t seat)
 {
     enum rvn_screen_id id = rvn_screen_current(m);
     uint32_t n = rvn_screen_items(m, NULL, 0), f = n ? (m->focus[m->depth - 1] % n) : 0;
@@ -307,10 +332,20 @@ static int activate_focused(struct rvn_screen_mgr *m)
     case RVN_SCREEN_NEW_GAME:
         return f ? pop_or_main(m) : rvn_screen_replace(m, RVN_SCREEN_LOADING) == 0;
     case RVN_SCREEN_MP_LOBBY:
-        if (f == 0) return rvn_screen_replace(m, RVN_SCREEN_LOADING) == 0;
+        if (f == 0) {
+            m->mp_start_requested = 1u;
+            return rvn_screen_replace(m, RVN_SCREEN_LOADING) == 0;
+        }
         if (f == 1) return start_text_entry(m, 1, "Player Name", m->mp_player_name);
         if (f == 2) {
             m->mp_ruleset_idx = (uint8_t)((m->mp_ruleset_idx + 1u) % 3u);
+            if (m->mp_ruleset_idx == 2u) m->mp_duel_opt_in_mask = 0u;
+            ++m->transitions;
+            return 1;
+        }
+        if (m->mp_ruleset_idx == 2u && f == 3u) {
+            if (seat >= RVN_MP_SEATS) return 0;
+            m->mp_duel_opt_in_mask ^= (uint8_t)(1u << seat);
             ++m->transitions;
             return 1;
         }
@@ -439,7 +474,7 @@ int rvn_screen_handle_cmd(struct rvn_screen_mgr *m, const struct rvn_cmd *cmd)
         ++m->transitions;
         return 1;
     }
-    if (press && cmd->action == RVN_ACT_MENU_CONFIRM) return activate_focused(m);
+    if (press && cmd->action == RVN_ACT_MENU_CONFIRM) return activate_focused(m, cmd->seat);
     if (press && (back || pause)) {
         if (m->depth > 1) return rvn_screen_pop(m) == 0;
         if (id == RVN_SCREEN_MAIN_MENU) return rvn_screen_push(m, RVN_SCREEN_CONFIRM) == 0;
@@ -525,7 +560,7 @@ int rvn_screen_handle_pointer(struct rvn_screen_mgr *m, int32_t x, int32_t y,
         if (px >= r.x && px < (int64_t)r.x + r.w &&
             py >= r.y && py < (int64_t)r.y + r.h) {
             m->focus[m->depth - 1u] = i;
-            return pressed ? activate_focused(m) : 1;
+            return pressed ? activate_focused(m, 0) : 1;
         }
     }
     return 0;

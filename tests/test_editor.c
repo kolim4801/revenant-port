@@ -124,6 +124,44 @@ static int test_readonly_guards(void)
   CHECK(rvn_editor_doc_load_sector_vfs(&doc, &vfs, "Map/0_0_1.dat", &sec_idx) == RVN_EDITOR_OK);
   CHECK(rvn_editor_move_entity(&doc, sec_idx, 0, 1, 1024, 3) == RVN_EDITOR_OK);
   CHECK(rvn_editor_delete_entity(&doc, sec_idx, 0) == RVN_EDITOR_ERR_READONLY);
+  CHECK(rvn_editor_delete_entity(&doc, sec_idx, 1) == RVN_EDITOR_ERR_READONLY);
+  CHECK(doc.sectors[sec_idx].map.header_count == 1);
+  CHECK(rvn_editor_duplicate_entity(&doc, sec_idx, 0, 16, 16, 0, NULL) == RVN_EDITOR_ERR_READONLY);
+  CHECK(rvn_editor_duplicate_entity(&doc, sec_idx, 1, 16, 16, 0, NULL) == RVN_EDITOR_ERR_READONLY);
+  {
+    uint8_t body[58] = {1, 'C' ^ 0x80};
+    body[11] = 8;
+    memset(body + 18, 0xa5, 40);
+    struct rvn_map_record recs[] = {
+      {.raw_a = 58, .body_len = 58}, {.raw_a = 4, .body_off = 58, .body_len = 4}
+    };
+    uint8_t blob[62];
+    memcpy(blob, body, sizeof body);
+    memset(blob + sizeof body, 0x55, 4);
+    const struct rvn_map_sector sector = {.version = 15, .header_size = 16,
+      .header_count = 2, .record_count = 2, .records = recs, .blob = blob, .blob_len = sizeof blob};
+    CHECK(rvn_map_write(&sector, &bytes, &len) == RVN_MAP_OK);
+    snprintf(path, sizeof path, "%s/Map/0_0_2.dat", tmp_root);
+    write_file(path, bytes, len);
+    free(bytes);
+    struct rvn_vfs vfs2;
+    rvn_vfs_init(&vfs2);
+    CHECK(rvn_vfs_mount_dir(&vfs2, tmp_root) == RVN_VFS_OK);
+    CHECK(rvn_editor_doc_load_sector_vfs(&doc, &vfs2, "Map/0_0_2.dat", &sec_idx) == RVN_EDITOR_OK);
+    rvn_vfs_destroy(&vfs2);
+    CHECK(rvn_editor_delete_entity(&doc, sec_idx, 1) == RVN_EDITOR_ERR_READONLY);
+    uint64_t hash = rvn_editor_doc_hash(&doc);
+    uint32_t duplicate;
+    CHECK(rvn_editor_duplicate_entity(&doc, sec_idx, 0, 16, 16, 0, &duplicate) == RVN_EDITOR_OK);
+    const struct rvn_map_sector *map = &doc.sectors[sec_idx].map;
+    const struct rvn_map_record *dup = &map->records[duplicate];
+    CHECK(dup->body_len == sizeof body && memcmp(map->blob + dup->body_off + 18, body + 18, 40) == 0);
+    struct rvn_editor_entity ent;
+    CHECK(rvn_editor_get_entity(&doc, sec_idx, duplicate, &ent) == RVN_EDITOR_OK &&
+          ent.x == 16 && ent.y == 2064 && ent.z == 0);
+    CHECK(memcmp(map->blob + dup->body_off, body, 6) == 0);
+    CHECK(rvn_editor_undo(&doc) == RVN_EDITOR_OK && rvn_editor_doc_hash(&doc) == hash);
+  }
   rvn_vfs_destroy(&vfs);
   rvn_editor_doc_free(&doc);
   if (move == RVN_EDITOR_ERR_READONLY && flags == RVN_EDITOR_ERR_READONLY && del == RVN_EDITOR_ERR_READONLY)

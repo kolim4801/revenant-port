@@ -397,6 +397,42 @@ static int compare_entries(const void *a, const void *b)
   return strcmp(lhs->path, rhs->path);
 }
 
+static void check_chr_export(const struct rvn_mp_char *mc, const struct rvn_chr *orig)
+{
+  struct rvn_chr exported = {0}, parsed = {0};
+  struct rvn_mp_char result;
+  uint8_t *bytes = NULL;
+  size_t len = 0;
+  CHECK(rvn_mp_char_to_chr(mc, orig, &exported) == 0);
+  CHECK(rvn_chr_write(&exported, &bytes, &len) == RVN_SAVE_OK);
+  CHECK(rvn_chr_parse(bytes, len, &parsed) == RVN_SAVE_OK);
+  CHECK(rvn_mp_char_from_chr(&result, &parsed) == 0);
+  CHECK(strcmp(result.name, mc->name) == 0 && strcmp(result.archetype, mc->archetype) == 0);
+  CHECK(result.level == mc->level && result.exp == mc->exp);
+  CHECK(result.base_hp == mc->base_hp && result.base_mana == mc->base_mana &&
+        result.base_stamina == mc->base_stamina);
+  CHECK(result.strn == mc->strn && result.cons == mc->cons && result.agil == mc->agil &&
+        result.rflx == mc->rflx && result.mind == mc->mind && result.luck == mc->luck);
+  CHECK(result.gold == mc->gold);
+  free(bytes); rvn_chr_free(&exported); rvn_chr_free(&parsed);
+}
+
+static void test_chr_export(void)
+{
+  struct rvn_mp_char mc;
+  rvn_mp_char_defaults(&mc, "Synthetic", "Bayne");
+  mc.level = 7; mc.exp = 1234; mc.base_hp = 180; mc.base_mana = 70; mc.base_stamina = 90;
+  mc.strn = 11; mc.cons = 12; mc.agil = 13; mc.rflx = 14; mc.mind = 15; mc.luck = 16;
+  mc.gold = 777;
+  check_chr_export(&mc, NULL);
+  struct rvn_chr money_template = {0};
+  CHECK(rvn_mp_char_to_chr(&mc, NULL, &money_template) == 0);
+  mc.gold = 0;
+  check_chr_export(&mc, NULL);
+  check_chr_export(&mc, &money_template);
+  rvn_chr_free(&money_template);
+}
+
 static int load_owner_chars(const struct rvn_vfs *vfs, struct rvn_mp_char chars[RVN_MP_SEATS])
 {
   struct rvn_vfs_entry_info *entries;
@@ -420,6 +456,15 @@ static int load_owner_chars(const struct rvn_vfs *vfs, struct rvn_mp_char chars[
     CHECK(rvn_chr_parse(buf, len, &chr) == RVN_SAVE_OK);
     free(buf);
     CHECK(rvn_mp_char_from_chr(&chars[i], &chr) == 0);
+    if (i == 0) {
+      struct rvn_mp_char changed = chars[i];
+      strcpy(changed.name, "Exported Hero");
+      changed.level = 7; changed.exp = 4500; changed.gold = 123;
+      changed.base_hp = 180; changed.base_mana = 80; changed.base_stamina = 90;
+      changed.strn = 11; changed.cons = 12; changed.agil = 13;
+      changed.rflx = 14; changed.mind = 15; changed.luck = 16;
+      check_chr_export(&changed, &chr);
+    }
     rvn_chr_free(&chr);
     chars[i].gold = 400;
     chars[i].pk_opt_in = 1;
@@ -623,6 +668,7 @@ int main(int argc, char **argv)
   test_module_and_rules(&wm);
   test_persistence_and_trace(&wm);
   test_chr_import(&wm);
+  test_chr_export();
   rvn_walkmap_free(&wm);
   const char *owner = getenv("RVN_OWNER_DIR");
   if ((owner == NULL || *owner == '\0') && argc > 1)

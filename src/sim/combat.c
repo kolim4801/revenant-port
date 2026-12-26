@@ -168,9 +168,14 @@ void rvn_combatant_init(struct rvn_combatant *c, const struct rvn_combat_rules *
 {
     if (!c)
         return;
+    char saved_name[sizeof c->name];
+    copy_text(saved_name, sizeof saved_name, char_name ? char_name : "Actor");
+    int32_t char_idx = rvn_char_catalog_index(chars, char_name);
     memset(c, 0, sizeof *c);
-    copy_text(c->name, sizeof c->name, char_name ? char_name : "Actor");
-    c->char_idx = rvn_char_catalog_index(chars, char_name);
+    c->last_attacker_idx = -1;
+    c->poison_attacker_idx = -1;
+    copy_text(c->name, sizeof c->name, saved_name);
+    c->char_idx = char_idx;
     c->world_entity = UINT32_MAX;
     c->is_player = is_player != 0;
     c->weapon_mask = RVN_WM_HAND;
@@ -716,9 +721,13 @@ static uint32_t melee_target(const struct rvn_combatant *actors, uint32_t count,
              !in_strike_arc(fx, fy, dx, dy, dist, atk ? atk->hit_angle : 128)))
             continue;
         const struct rvn_char_def *other_def = char_at(chars, other->char_idx);
-        if (def && other_def ? !rvn_char_is_hostile(def, other_def, allow_pvp)
-                             : other->is_player == att->is_player && !allow_pvp)
+        if (att->is_player && other->is_player) {
+            if (!allow_pvp || (allow_pvp == 2 && !(att->pvp_opt_in && other->pvp_opt_in)))
+                continue;
+        } else if (def && other_def ? !rvn_char_is_hostile(def, other_def, 0)
+                                    : other->is_player == att->is_player) {
             continue;
+        }
         best = j;
         nearest = dist;
     }
@@ -906,6 +915,8 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
 {
     if (!actors)
         return;
+    for (uint32_t i = 0; i < count; ++i)
+        actors[i].last_attacker_idx = -1;
     struct rvn_combat_rules defaults;
     if (!rules) {
         rvn_combat_rules_defaults(&defaults);
@@ -942,6 +953,8 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
             c->hp = 0;
             set_state(c, RVN_COMBAT_DEAD, c->state_duration, "death");
         }
+        if (c->poison_ticks == 0 && c->hp > 0)
+            c->poison_attacker_idx = -1;
         if (c->state == RVN_COMBAT_DEAD)
             continue;
         if (c->poison_ticks > 0) {
@@ -960,11 +973,14 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
                 c->hp = next_hp;
                 if (c->hp <= 0) {
                     c->hp = 0;
+                    c->last_attacker_idx = c->poison_attacker_idx;
                     set_state(c, RVN_COMBAT_DEAD, c->state_duration, "death");
                     continue;
                 }
             }
         }
+        if (c->poison_ticks == 0 && c->hp > 0)
+            c->poison_attacker_idx = -1;
         if (paralyzed) {
             c->hold_block = 0u;
             if (c->state == RVN_COMBAT_BLOCK)
@@ -993,9 +1009,15 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
                 c->hit_resolved = 1;
                 const struct rvn_char_def *def = char_at(chars, c->char_idx);
                 uint32_t target = melee_target(actors, count, i, chars, def, atk, allow_pvp);
-                if (target != UINT32_MAX)
+                if (target != UINT32_MAX) {
+                    int32_t prev_hp = actors[target].hp;
+                    int32_t prev_poison = actors[target].poison_ticks;
                     melee_hit(c, &actors[target], rules, chars, def, atk, rng);
-                else if (atk && !(atk->flags & RVN_CA_NOMISS) && atk->miss_state[0])
+                    if (actors[target].poison_ticks > prev_poison)
+                        actors[target].poison_attacker_idx = (int32_t)i;
+                    if (actors[target].hp < prev_hp)
+                        actors[target].last_attacker_idx = (int32_t)i;
+                } else if (atk && !(atk->flags & RVN_CA_NOMISS) && atk->miss_state[0])
                     copy_text(c->anim_state, sizeof c->anim_state, atk->miss_state);
                 c->invis_ticks = 0u;
                 c->state_duration = c->state_duration > c->state_tick
