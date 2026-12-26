@@ -37,7 +37,10 @@ static const char class_def[] =
     ITEM("SCROLL", "Paper Strip", "0x100c0001")
     BLOCK("AMMO", "Stack STCK 1\nVal VAL 0",
           "\"Cork Bolt\" \"bolt.i2d\" 0x100d0001 {1, 0} {}")
-    ITEM("RANGEDWEAPON", "Reed Bow", "0x100e0001");
+    BLOCK("RANGEDWEAPON", "EqSlot EQSL 3\nType TYPE 0",
+          "\"Reed Bow\" \"fixture\" 0x100e0001 {3, 0} {}\n"
+          "\"Oak CrossBow\" \"fixture\" 0x100e0002 {3, 0} {}\n"
+          "\"Bolt Launcher\" \"fixture\" 0x100e0003 {3, 7} {}");
 
 static const char weapon_def[] =
     "WEAPON \"Oak Blade\"\nBEGIN\nBASICMODS 3, 2, 18, 0, 3, 120, 4, 14\n"
@@ -74,7 +77,7 @@ static void synthetic_catalog_and_equip(struct rvn_item_catalog *cat)
     CHECK(rvn_item_catalog_load_class_buf(cat, (const uint8_t *)class_def, sizeof class_def - 1) == 0);
     CHECK(rvn_item_catalog_apply_weapon_buf(cat, (const uint8_t *)weapon_def, sizeof weapon_def - 1) == 0);
     CHECK(rvn_item_catalog_apply_armor_buf(cat, (const uint8_t *)armor_def, sizeof armor_def - 1) == 0);
-    CHECK(cat->count == 16);
+    CHECK(cat->count == 18);
     const struct rvn_item_def *token = rvn_item_catalog_find_name(cat, "Tin Token");
     CHECK(token && token->talisman_code == 65 && token->value == 23);
     CHECK(token && token->stack_limit == 99);
@@ -163,6 +166,16 @@ static void synthetic_catalog_and_equip(struct rvn_item_catalog *cat)
     CHECK(comb.weapon_damage == 0 && comb.weapon_damage_mod == 0 &&
           comb.weapon_poison == 0 && comb.armor_prot == 5 &&
           comb.poison_resist == 0 && comb.weapon_mask == RVN_WM_HAND);
+
+    const uint16_t ranged_masks[] = {RVN_WM_BOW, RVN_WM_CROSSBOW, RVN_WM_CROSSBOW};
+    rvn_inv_init(&inv, 0);
+    for (uint32_t i = 0; i < sizeof ranged_masks / sizeof ranged_masks[0]; ++i) {
+        const uint32_t type_id = 0x100e0001u + i;
+        cls.allowed_weapons = ranged_masks[i];
+        CHECK(rvn_inv_add(&inv, cat, type_id, 1) == 0);
+        CHECK(rvn_inv_equip(&inv, cat, type_id, &sheet, &cls, &comb) == 0);
+        CHECK(comb.weapon_mask == ranged_masks[i]);
+    }
 }
 
 static void synthetic_interactions(const struct rvn_item_catalog *cat)
@@ -255,6 +268,55 @@ static void owner_gate(const char *root)
     rvn_item_catalog_init(&cat2);
     CHECK(rvn_vfs_mount_zip_under(&vfs, root, "imagery.rvi") == RVN_VFS_OK);
     CHECK(rvn_item_catalog_load_vfs(&cat, &vfs) == 0);
+    CHECK(rvn_vfs_mount_zip_under(&vfs, root, "resources.rvr") == RVN_VFS_OK);
+    struct rvn_prog_rules rules;
+    struct rvn_spell_catalog spells = {0};
+    CHECK(rvn_prog_rules_load_vfs(&vfs, "rules.def", &rules) == 0);
+    CHECK(rvn_spell_catalog_load_vfs(&vfs, "spell.def", &spells) == 0);
+    const struct rvn_class_rules *revenant = rvn_prog_find_class(&rules, "Revenant");
+    struct rvn_char_sheet starter;
+    rvn_char_sheet_init(&starter, &rules, "Revenant", 1);
+    CHECK(revenant != NULL && starter.stats[0] >= 16 && starter.stats[1] >= 10);
+    const struct { const char *name; int slot, min_str, min_con; } starter_items[] = {
+        {"Short Sword", 4, 16, -1}, {"Red Cloth Shirt", 2, -1, -1},
+        {"Brown Cloth Pants", 9, -1, -1}, {"Black Cloth Boots", 10, 14, 10}
+    };
+    struct rvn_inventory starter_inv;
+    struct rvn_combatant starter_comb = {0};
+    rvn_inv_init(&starter_inv, 0);
+    for (size_t i = 0; i < sizeof starter_items / sizeof starter_items[0]; ++i) {
+        const struct rvn_item_def *def = rvn_item_catalog_find_name(&cat, starter_items[i].name);
+        CHECK(def != NULL && def->eq_slot == starter_items[i].slot);
+        if (starter_items[i].min_str >= 0) CHECK(def->min_strength == starter_items[i].min_str);
+        if (starter_items[i].min_con >= 0) CHECK(def->min_constitution == starter_items[i].min_con);
+        CHECK(rvn_inv_add(&starter_inv, &cat, def->type_id, 1) == 0);
+        CHECK(rvn_inv_equip(&starter_inv, &cat, def->type_id, &starter, revenant, &starter_comb) == 0);
+        CHECK(starter_inv.equipped_valid[def->eq_slot]);
+    }
+    const struct { const char *code, *name; } named_spells[] = {
+        {"L", "Poison"}, {"B", "Nourish"}, {"E", "Might"}, {"BE", "Fist Mastery"}
+    };
+    for (size_t i = 0; i < sizeof named_spells / sizeof named_spells[0]; ++i) {
+        int32_t idx = rvn_spell_resolve_talismans(&spells, named_spells[i].code, INT32_MAX);
+        CHECK(idx >= 0 && (uint32_t)idx < spells.variant_count);
+        const struct rvn_spell_variant *variant = &spells.variants[idx];
+        CHECK(variant->spell_idx >= 0 && (uint32_t)variant->spell_idx < spells.spell_count);
+        CHECK(strcmp(spells.spells[variant->spell_idx].name, named_spells[i].name) == 0);
+        CHECK(rvn_spell_resolve_talismans(&spells, named_spells[i].code, variant->req_skill) == idx);
+    }
+    for (char code = 'A'; code <= 'L'; ++code) {
+        int found = 0;
+        for (uint32_t i = 0; i < spells.variant_count; ++i) {
+            const struct rvn_spell_variant *variant = &spells.variants[i];
+            if (strchr(variant->talismans, code) != NULL &&
+                rvn_spell_resolve_talismans(&spells, variant->talismans, variant->req_skill) >= 0) {
+                found = 1;
+                break;
+            }
+        }
+        CHECK(found);
+    }
+    rvn_spell_catalog_free(&spells);
     for (size_t i = 0; i < cat.count; ++i) {
         const struct rvn_item_def *def = &cat.items[i];
         if (def->item_class == RVN_ITEM_WEAPON) {

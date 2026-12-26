@@ -65,6 +65,9 @@ struct rvn_settings {
  * defaults. A final line without a trailing newline is still a valid line. */
 int rvn_settings_load(const char *path, struct rvn_settings *out, char *err,
                       size_t errsz);
+int rvn_settings_set(struct rvn_settings *s, const char *section, const char *key,
+                     const char *value);
+int rvn_settings_save(const char *path, const struct rvn_settings *s);
 const char *rvn_settings_get(const struct rvn_settings *s, const char *section,
                              const char *key, const char *defval);
 long rvn_settings_geti(const struct rvn_settings *s, const char *section,

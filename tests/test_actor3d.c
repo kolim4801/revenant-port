@@ -450,6 +450,25 @@ static void check_owner_assets(const char *owner_dir)
     CHECK(rvn_hud_art_has_hud(art) != 0);
     check_hud_render(art, cache);
 
+    struct rvn_frame overlay = {0};
+    const char *labels[] = {"Sword", "Shield"};
+    struct rvn_hud_shop shop = {.salesperson = "Merchant", .shop_type = "Shop",
+                                .item_count = 2u, .item_labels = labels};
+    struct rvn_hud_dialogue dialogue = {.speaker_name = "Sardok", .text = "Welcome",
+                                        .choices = {"Yes", "No"}, .choice_count = 2u};
+    rvn_frame_alloc(&overlay, 640u, 480u);
+    CHECK(overlay.px != NULL);
+    memset(overlay.px, 0, (size_t)overlay.w * overlay.h * 4u);
+    CHECK(rvn_hud_art_draw_shop(art, &overlay, NULL, &shop) == 0);
+    CHECK(count_hud_region(&overlay, 0u, 0u, 640u, 480u) > 0u);
+    for (unsigned alpha = 128u; alpha <= 255u; alpha += 127u) {
+        memset(overlay.px, 0, (size_t)overlay.w * overlay.h * 4u);
+        dialogue.fade_alpha = (uint8_t)alpha;
+        CHECK(rvn_hud_art_draw_dialogue(art, &overlay, NULL, cache, &dialogue) == 0);
+        CHECK(count_hud_region(&overlay, 0u, 0u, 640u, 480u) > 0u);
+    }
+    rvn_frame_free(&overlay);
+
     rvn_hud_art_destroy(art);
     rvn_actor3d_slot_free(&slot);
     rvn_actor3d_cache_destroy(cache);
@@ -474,6 +493,41 @@ static void check_dialogue_overlay_smoke(void)
     };
     CHECK(rvn_hud_art_draw_dialogue(art, &fb, NULL, NULL, &dlg) == 0);
     CHECK(count_hud_region(&fb, 6u, 101u, 446u, 120u) > 0u);
+    CHECK(count_hud_region(&fb, 26u, 300u, 400u, 115u) > 0u);
+    for (unsigned i = 0; i < 4u; ++i)
+        CHECK(fb.px[((size_t)105u * fb.w + 440u) * 4u + i] == 0u);
+    for (int choice = 0; choice < 2; ++choice) {
+        int found = 0;
+        for (int y = 300; y < 415; ++y) {
+            if (rvn_hud_art_dialogue_hit_choice(art, 640u, 480u, NULL, &dlg, 100, y) != choice)
+                continue;
+            CHECK(rvn_hud_art_dialogue_hit_choice(art, 1280u, 960u, NULL, &dlg, 200, y * 2) == choice);
+            found = 1;
+        }
+        CHECK(found);
+    }
+    CHECK(rvn_hud_art_dialogue_hit_choice(art, 640u, 480u, NULL, &dlg, 10, 10) == -1);
+    CHECK(rvn_hud_art_dialogue_hit_choice(art, 1280u, 960u, NULL, &dlg, 10, 10) == -1);
+
+    const char *labels[] = {"Sword", "Shield"};
+    struct rvn_hud_shop shop = {.item_count = 2u, .item_labels = labels};
+    memset(fb.px, 0, (size_t)fb.w * fb.h * 4u);
+    CHECK(rvn_hud_art_draw_shop(art, &fb, NULL, &shop) == 0);
+    CHECK(count_hud_region(&fb, 0u, 0u, 640u, 480u) > 0u);
+    CHECK(rvn_hud_art_shop_hit(640u, 480u, &shop, 80, 100) == -2);
+    CHECK(rvn_hud_art_shop_hit(640u, 480u, &shop, 350, 100) == -3);
+    CHECK(rvn_hud_art_shop_hit(640u, 480u, &shop, 120, 132) == 0);
+    CHECK(rvn_hud_art_shop_hit(640u, 480u, &shop, 120, 154) == 1);
+    CHECK(rvn_hud_art_shop_hit(640u, 480u, &shop, 10, 10) == -1);
+    memset(fb.px, 0, (size_t)fb.w * fb.h * 4u);
+    CHECK(rvn_hud_art_draw_shop(NULL, &fb, NULL, &shop) == 0);
+    CHECK(count_hud_region(&fb, 0u, 0u, 640u, 480u) > 0u);
+    shop.item_count = 15u;
+    shop.scroll = 4u;
+    shop.focus = 4;
+    CHECK(rvn_hud_art_shop_hit(640u, 480u, &shop, 120, 132) == 4);
+    shop.focus = 10;
+    CHECK(rvn_hud_art_shop_hit(640u, 480u, &shop, 120, 132) == 4);
 
     rvn_frame_free(&fb);
     rvn_hud_art_destroy(art);

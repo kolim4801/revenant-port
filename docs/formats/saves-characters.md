@@ -89,6 +89,18 @@ All multibyte fields are little-endian.
 | `0x18 + name_len` | `u32 obj_flags`, followed by `i32 x, y, z` |
 | `0x28 + name_len` | Verbatim `tail` through EOF |
 
+| Offset within `tail` | Layout |
+|---|---|
+| 36 | `u8 stat_count`, observed as 90 in all 24 retail characters from `Deathmatch1..6.rvm` |
+| 37 | `stat_count` consecutive 8-byte records, each with a little-endian `i32 value` followed by a four-byte tag XOR-encoded bytewise with `0x80` |
+| `37 + stat_count * 8` | Optional animation state with a marker byte of `1`, a `u8 anim_len`, and `anim_len` plain printable ASCII bytes (`0x20..0x7e`) |
+
+Decoded tags contain one to four characters from `[A-Z0-9]` followed by NUL
+padding to four bytes. Examples include `HLT`, `MAN`, and `STRN`. The animation
+bytes must fit in the remaining tail. For example, `walk` uses length 4.
+The writer serializes the tail verbatim. Editing a stat replaces only its
+four value bytes.
+
 ### `.sav`
 
 | Offset | Layout |
@@ -103,4 +115,4 @@ All multibyte fields are little-endian.
 | After the last record | Verbatim `tail` through EOF |
 
 API limits are `RVN_SAVE_MAX_BYTES` (16 MiB), `RVN_SAV_MAX_VARS` (65,536),
-and `RVN_CHR_MAX_NAME` (255).
+`RVN_CHR_MAX_NAME` (255), and `RVN_CHR_MAX_STATS` (255).

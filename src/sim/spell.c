@@ -4,6 +4,7 @@
 #include "fmt/def.h"
 #include "vfs/vfs.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,41 @@ static int spell_eq(const char *a, const char *b)
 {
     while (*a && spell_fold(*a) == spell_fold(*b)) { ++a; ++b; }
     return spell_fold(*a) == spell_fold(*b);
+}
+
+static int spell_contains(const char *name, const char *needle)
+{
+    for (; *name; ++name) {
+        const char *a = name, *b = needle;
+        while (*a && *b && spell_fold((unsigned char)*a) == spell_fold((unsigned char)*b)) {
+            ++a;
+            ++b;
+        }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+static size_t spell_trim(const char **name)
+{
+    while (isspace((unsigned char)**name))
+        ++*name;
+    size_t len = strlen(*name);
+    while (len && isspace((unsigned char)(*name)[len - 1]))
+        --len;
+    return len;
+}
+
+static int spell_name_eq(const char *a, const char *b)
+{
+    size_t len = spell_trim(&a);
+    if (len != spell_trim(&b))
+        return 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (spell_fold((unsigned char)a[i]) != spell_fold((unsigned char)b[i]))
+            return 0;
+    }
+    return 1;
 }
 
 static const char *spell_tok(const struct rvn_def *d, const struct rvn_def_node *n,
@@ -178,6 +214,8 @@ int rvn_spell_catalog_load_buf(const uint8_t *buf, size_t len, struct rvn_spell_
             if (IS(0, "NAME")) COPY(s->name, 1);
             else if (IS(0, "ICONNAME")) COPY(s->icon_name, 1);
             else if (IS(0, "ANIMATION")) COPY(s->anim_name, 1);
+            else if (IS(0, "DESCRIPTION")) COPY(s->description, 1);
+            else if (IS(0, "STATLINE")) COPY(s->statline, 1);
             else if (IS(0, "DAMAGETYPE")) s->damage_type = (int32_t)NUM(1, n->tok_count);
             else if (IS(0, "DELAY")) s->delay_ticks = (int32_t)NUM(1, n->tok_count);
             else if (IS(0, "POISONCHANCE")) s->poison_chance = (int32_t)NUM(1, n->tok_count);
@@ -355,7 +393,30 @@ int rvn_spell_resolve_vfx(const struct rvn_spell_def *s_opt,
         {"burn", "Imagery/Magic/burnbabyburn.i3d", RVN_SPELL_VFX_CASTER},
         {"appear", "Imagery/Magic/appear.I3D", RVN_SPELL_VFX_NORMAL},
         {"gvortex", "Imagery/Magic/gvortex.I3D", RVN_SPELL_VFX_NORMAL},
-        {"irisflare", "Imagery/Misc/irisflare.i3d", RVN_SPELL_VFX_NORMAL}
+        {"irisflare", "Imagery/Misc/irisflare.i3d", RVN_SPELL_VFX_NORMAL},
+        {"jtele", "Imagery/Magic/jtele.i3d", RVN_SPELL_VFX_NORMAL},
+        {"jteled", "Imagery/Magic/jteled.i3d", RVN_SPELL_VFX_NORMAL},
+        {"iced", "Imagery/Magic/Iced.i3d", RVN_SPELL_VFX_NORMAL},
+        {"combatflash", "Imagery/Misc/Impact.i3d", RVN_SPELL_VFX_NORMAL},
+        {"redfont", "Imagery/Magic/redfont.i3d", RVN_SPELL_VFX_NORMAL},
+        {"cyanfont", "Imagery/Magic/cyanfont.i3d", RVN_SPELL_VFX_NORMAL},
+        {"nakrnoth", "Imagery/Magic/nakrnoth.i3d", RVN_SPELL_VFX_NORMAL},
+        {"ymaelstrom", "Imagery/Magic/ymaelstrom.i3d", RVN_SPELL_VFX_NORMAL},
+        {"spiderpoison", "Imagery/Magic/poisoncloud.I3D", RVN_SPELL_VFX_NORMAL},
+        {"priest fire flash", "Imagery/Magic/fireflash.i3d", RVN_SPELL_VFX_NORMAL},
+        {"priest bolt", "Imagery/Magic/newlightstrip.i3d", RVN_SPELL_VFX_BEAM},
+        {"priest fireball", "Imagery/Magic/fireball.i3d", RVN_SPELL_VFX_PROJECTILE},
+        {"priest fire wind", "Imagery/Magic/firewind.i3d", RVN_SPELL_VFX_NORMAL},
+        {"priest tornado", "Imagery/Magic/tornado.i3d", RVN_SPELL_VFX_NORMAL},
+        {"priest ice bolt", "Imagery/Magic/icebolt.i3d", RVN_SPELL_VFX_PROJECTILE},
+        {"priest ice storm", "Imagery/Magic/icebolt.i3d", RVN_SPELL_VFX_PROJECTILE},
+        {"priest napalm", "Imagery/Magic/fireball.i3d", RVN_SPELL_VFX_PROJECTILE},
+        {"priest meteor storm", "Imagery/Magic/comet.I3D", RVN_SPELL_VFX_NORMAL},
+        {"priest heal", "Imagery/Magic/heal.i3d", RVN_SPELL_VFX_CASTER},
+        {"highpriest heal", "Imagery/Magic/heal.i3d", RVN_SPELL_VFX_CASTER},
+        {"priest aura", "Imagery/Magic/aura.i3d", RVN_SPELL_VFX_CASTER},
+        {"priest invisibility", "Imagery/Magic/invisible.i3d", RVN_SPELL_VFX_CASTER},
+        {"priest mana drain", "Imagery/Magic/manadrain.i3d", RVN_SPELL_VFX_NORMAL}
     };
     if (!out_path || !cap) return -1;
     out_path[0] = 0;
@@ -376,7 +437,7 @@ int rvn_spell_resolve_vfx(const struct rvn_spell_def *s_opt,
     for (unsigned k = 0; k < 4u; ++k) {
         if (!keys[k]) continue;
         for (size_t i = 0; i < sizeof table / sizeof table[0]; ++i) {
-            if (spell_eq(keys[k], table[i].key)) {
+            if (spell_name_eq(keys[k], table[i].key)) {
                 if (!has_imagery) spell_copy(out_path, cap, table[i].path);
                 if (out_mode && !on_caster) *out_mode = table[i].mode;
                 return 0;
@@ -405,6 +466,45 @@ int rvn_spell_resolve_vfx(const struct rvn_spell_def *s_opt,
     return 0;
 }
 
+int32_t rvn_spell_find_variant_by_name(const struct rvn_spell_catalog *cat,
+                                      const char *name)
+{
+    if (!cat || !cat->variants || !name || !spell_trim(&name))
+        return -1;
+    for (uint32_t i = 0; i < cat->variant_count && i <= INT32_MAX; ++i) {
+        if (spell_name_eq(cat->variants[i].name, name))
+            return (int32_t)i;
+    }
+    if (!cat->spells)
+        return -1;
+    for (uint32_t i = 0; i < cat->variant_count && i <= INT32_MAX; ++i) {
+        int32_t spell_idx = cat->variants[i].spell_idx;
+        if (spell_idx >= 0 && (uint32_t)spell_idx < cat->spell_count &&
+            spell_name_eq(cat->spells[spell_idx].name, name))
+            return (int32_t)i;
+    }
+    return -1;
+}
+
+int rvn_spell_is_summon_name(const char *spell_name, char *out_char_name, size_t cap)
+{
+    static const char prefix[] = "summon";
+    if (!spell_name || !out_char_name || !cap)
+        return 0;
+    for (size_t i = 0; i < sizeof prefix - 1; ++i) {
+        if (spell_fold((unsigned char)*spell_name++) != (unsigned char)prefix[i])
+            return 0;
+    }
+    size_t len = spell_trim(&spell_name);
+    if (!len)
+        return 0;
+    if (len >= cap)
+        len = cap - 1;
+    memmove(out_char_name, spell_name, len);
+    out_char_name[len] = '\0';
+    return 1;
+}
+
 int32_t rvn_spell_resolve_talismans(const struct rvn_spell_catalog *cat,
                                     const char *code, int32_t invoke_skill)
 {
@@ -429,6 +529,7 @@ uint64_t rvn_spell_catalog_hash(const struct rvn_spell_catalog *cat)
     for (uint32_t i = 0; i < cat->spell_count; ++i) {
         const struct rvn_spell_def *s = &cat->spells[i];
         STR(s->name); STR(s->icon_name); STR(s->anim_name);
+        STR(s->description); STR(s->statline);
         U32(s->damage_type); U32(s->delay_ticks); U32(s->poison_chance); U32(s->flags);
         STR(s->light_rgb); BYTE(s->light_intensity); BYTE(s->light_mult);
         U32(s->first_variant); U32(s->variant_count);
@@ -581,9 +682,10 @@ void rvn_char_sheet_init(struct rvn_char_sheet *sheet, const struct rvn_prog_rul
     sheet->next_level_xp = (int32_t)((int64_t)sheet->level * (sheet->level + 1) * 500);
 
     const struct rvn_class_rules *cls = rvn_prog_find_class(pr, sheet->class_name);
+    const int32_t min_stat = sheet->level == 1 && spell_eq(sheet->class_name, "Revenant") ? 10 : 4;
     for (int i = 0; i < RVN_STAT_COUNT; ++i) {
         int32_t stat = 12 + (cls ? cls->stat_reqs[i] / 4 : 0);
-        sheet->stats[i] = stat < 4 ? 4 : stat;
+        sheet->stats[i] = stat < min_stat ? min_stat : stat;
     }
     for (int i = 0; i < RVN_SKILL_COUNT; ++i)
         sheet->skills[i] = cls && cls->skill_mods[i] > 0 ? cls->skill_mods[i] : 0;
@@ -690,7 +792,7 @@ int rvn_spell_cast(struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
                    struct rvn_rng *rng, int32_t *out_damage)
 {
     if (!caster || !target || !cat || !cat->variants || variant_idx >= cat->variant_count ||
-        caster->hp <= 0 || caster->state == RVN_COMBAT_DEAD)
+        caster->hp <= 0 || caster->state == RVN_COMBAT_DEAD || caster->paralyze_ticks > 0)
         return -1;
     const struct rvn_spell_variant *v = &cat->variants[variant_idx];
     if (!cat->spells || v->spell_idx < 0 || (uint32_t)v->spell_idx >= cat->spell_count ||
@@ -707,7 +809,6 @@ int rvn_spell_cast(struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
     int life_drain = MATCH("Blood Drain") || MATCH("Vampiric Drain");
     int mana_drain = MATCH("Mana Drain") || MATCH("Priest Mana Drain") ||
                      MATCH("Essence Drain") || MATCH("YMana Drain") || MATCH("YManaDrain");
-    #undef MATCH
     if ((healing || cure) && !revive &&
         (target->hp <= 0 || target->state == RVN_COMBAT_DEAD))
         return -1;
@@ -715,6 +816,24 @@ int rvn_spell_cast(struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
     if (sheet) sheet->spell_cooldown = v->wait_ticks > 0 ? (uint32_t)v->wait_ticks : 10u;
     spell_copy(caster->anim_state, sizeof(caster->anim_state),
                *sp->anim_name ? sp->anim_name : "invoke1");
+
+    if (MATCH("Invisible") || MATCH("Invisibility") || MATCH("Priest Invisibility")) {
+        target->invis_ticks = 300u;
+        if (out_damage) *out_damage = 0;
+        return 0;
+    }
+    if (MATCH("Shield") || MATCH("Magic Shield") || MATCH("Protection") ||
+        MATCH("Iron Skin") || MATCH("Aura")) {
+        target->shield_ticks = 450u;
+        if (out_damage) *out_damage = 0;
+        return 0;
+    }
+    if (MATCH("Light") || MATCH("Illumination") || MATCH("Globe of Light")) {
+        target->light_ticks = 900u;
+        if (out_damage) *out_damage = 0;
+        return 0;
+    }
+    #undef MATCH
 
     int64_t damage = v->min_dmg;
     if (rng && v->max_dmg > v->min_dmg) {
@@ -734,14 +853,60 @@ int rvn_spell_cast(struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
         if (out_damage) *out_damage = cure ? 0 : dmg;
         return 0;
     }
+    #define ICE_NAME(name) (spell_name_eq((name), "ice arrow") || \
+                            spell_name_eq((name), "icebolt") || \
+                            spell_name_eq((name), "ice storm") || \
+                            spell_name_eq((name), "priest ice bolt") || \
+                            spell_name_eq((name), "priest ice storm"))
+    int is_ice = sp->damage_type == RVN_DT_FREEZE || ICE_NAME(sp->name) || ICE_NAME(v->name);
+    int is_paralyze = spell_contains(sp->name, "paralyze") || spell_contains(v->name, "paralyze") ||
+                      spell_contains(sp->name, "stun") || spell_contains(v->name, "stun");
+    #undef ICE_NAME
     const struct rvn_char_def *def_char = rvn_char_catalog_find(chars, target->name);
+    caster->invis_ticks = 0u;
+    if (target->boss_flags & RVN_CF_INVULNERABLE) {
+        if (is_ice && !(target->boss_flags & RVN_CF_MAGIC_IMMUNE) &&
+            (target->boss_flags & RVN_CF_FLYING) && target->iced_ticks < 72u)
+            target->iced_ticks = 72u;
+        if (is_paralyze && !(target->boss_flags & RVN_CF_MAGIC_IMMUNE) &&
+            !(def_char && def_char->no_paralyze) && target->paralyze_ticks < 90u)
+            target->paralyze_ticks = 90u;
+        if (out_damage) *out_damage = 0;
+        return 0;
+    }
     if (def_char && sp->damage_type >= 0 && sp->damage_type < 10) {
         int32_t resistance = def_char->damage_mods[sp->damage_type];
         damage = resistance >= 100 ? 0 : damage * (100 - (int64_t)resistance) / 100;
     }
+    int is_magic_dt = (sp->damage_type == RVN_DT_MAGICAL ||
+                       sp->damage_type == RVN_DT_BURN ||
+                       sp->damage_type == RVN_DT_FREEZE ||
+                       sp->damage_type == RVN_DT_POISON);
+    if ((target->boss_flags & RVN_CF_MAGIC_IMMUNE) && is_magic_dt) {
+        damage = 0;
+    } else {
+        if ((target->boss_flags & RVN_CF_HALFDAMAGE_MAGIC) && is_magic_dt) damage /= 2;
+        if ((target->boss_flags & RVN_CF_HALFDAMAGE_PHYS) && !is_magic_dt) damage /= 2;
+        if ((target->boss_flags & RVN_CF_ARMORED) && sp->damage_type != RVN_DT_FREEZE)
+            damage /= 7;
+        if (is_magic_dt && damage > 0 && target->shield_ticks > 0) {
+            damage -= 15;
+            if (damage < 1) damage = 1;
+        }
+    }
+    if (!(target->boss_flags & RVN_CF_MAGIC_IMMUNE) && is_ice && target->iced_ticks < 72u)
+        target->iced_ticks = 72u;
+    if (!(target->boss_flags & RVN_CF_MAGIC_IMMUNE) && is_paralyze &&
+        !(def_char && def_char->no_paralyze) && target->paralyze_ticks < 90u)
+        target->paralyze_ticks = 90u;
     dmg = spell_clamp(damage, 0, INT32_MAX);
     int32_t old_hp = target->hp;
-    target->hp = spell_clamp((int64_t)target->hp - dmg, 0, INT32_MAX);
+    int no_die = (target->boss_flags & RVN_CF_NODIE) && (int64_t)target->hp - dmg < 1;
+    if (no_die) {
+        if (target->hp > 1) target->hp = 1;
+    } else {
+        target->hp = spell_clamp((int64_t)target->hp - dmg, 0, INT32_MAX);
+    }
     int32_t dealt = old_hp > target->hp ? old_hp - target->hp : 0;
     if (life_drain)
         caster->hp = spell_clamp((int64_t)caster->hp + dealt / 2, 0,
@@ -749,10 +914,11 @@ int rvn_spell_cast(struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
     if (mana_drain)
         caster->mana = spell_clamp((int64_t)caster->mana + dealt / 2, 0,
                                    caster->max_mana > 0 ? caster->max_mana : INT32_MAX);
-    if (!target->hp) {
+    if (!target->hp && !no_die) {
         target->state = RVN_COMBAT_DEAD;
         spell_copy(target->anim_state, sizeof(target->anim_state), "death");
-    } else if (target_sheet && sp->poison_chance > 0) {
+    } else if (target_sheet && sp->poison_chance > 0 &&
+               !(target->boss_flags & RVN_CF_MAGIC_IMMUNE)) {
         uint32_t roll = rng ? rvn_rng_below(rng, 100) : 0;
         int32_t resistance = def_char ? def_char->damage_mods[RVN_DT_POISON] : 0;
         if (roll < (uint32_t)sp->poison_chance && resistance < 100) {

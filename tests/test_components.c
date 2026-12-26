@@ -42,7 +42,7 @@ int main(void)
   };
 
   /* version shape (single source of truth: src/core/version.h) */
-  CHECK(strcmp(RVN_VERSION_STR, "0.2.1") == 0);
+  CHECK(strcmp(RVN_VERSION_STR, "1.0.0") == 0);
 
   for (size_t i = 0; i < sizeof mods / sizeof mods[0]; i++) {
     const char *id = mods[i].component();

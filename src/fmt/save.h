@@ -8,6 +8,7 @@
 #define RVN_SAVE_MAX_BYTES (16u * 1024u * 1024u)
 #define RVN_SAV_MAX_VARS 65536u
 #define RVN_CHR_MAX_NAME 255u
+#define RVN_CHR_MAX_STATS 255u
 #define RVN_SAV_MODULE_CAP 96u
 #define RVN_SAVE_VERSION 15u
 
@@ -32,6 +33,11 @@ struct rvn_chr {
     int32_t x, y, z;
     uint8_t *tail;
     size_t tail_len;
+};
+
+struct rvn_chr_stat {
+    char tag[5];
+    int32_t value;
 };
 
 struct rvn_sav_var {
@@ -61,6 +67,14 @@ enum rvn_save_err rvn_chr_parse(const uint8_t *buf, size_t len, struct rvn_chr *
 /* Caller frees *out on success; outputs untouched on error. */
 enum rvn_save_err rvn_chr_write(const struct rvn_chr *c, uint8_t **out, size_t *out_len);
 uint64_t rvn_chr_hash(const struct rvn_chr *c);
+
+/* Inspect the validated stat table in tail. Failed reads leave outputs untouched. */
+uint32_t rvn_chr_stat_count(const struct rvn_chr *c);
+int rvn_chr_stat_at(const struct rvn_chr *c, uint32_t idx, struct rvn_chr_stat *out);
+int rvn_chr_find_stat(const struct rvn_chr *c, const char *tag, int32_t *out_value);
+/* Replace the first matching value in tail. Tag lookups are ASCII case-insensitive. */
+int rvn_chr_set_stat(struct rvn_chr *c, const char *tag, int32_t value);
+int rvn_chr_anim_state(const struct rvn_chr *c, char *out, size_t cap);
 
 void rvn_sav_init(struct rvn_sav *s);
 void rvn_sav_free(struct rvn_sav *s);

@@ -18,6 +18,7 @@ struct rvn_vfs;
 struct rvn_hash;
 struct rvn_codec_ogg;
 struct rvn_audio_device;
+struct rvn_audio_movie_buf;
 
 enum rvn_audio_err {
     RVN_AUDIO_OK = 0,
@@ -56,13 +57,20 @@ struct rvn_audio_voice {
     int loop, active;
 };
 
-/* Deterministic software stereo S16LE mixer for voices and music streams. */
+/* Deterministic software stereo S16LE mixer for voices, music and movies. */
 struct rvn_audio_mixer {
     uint8_t master_vol, sfx_vol, music_vol;
     uint32_t next_id;
     struct rvn_audio_voice voices[RVN_AUDIO_MAX_VOICES];
     struct rvn_audio_stream *music;
+    struct rvn_audio_stream *music_fade_from;
+    uint32_t music_fade_pos, music_fade_len;
     uint64_t frames_rendered;
+    struct rvn_audio_movie_buf *movie_pcm;
+    int16_t rev_l[1024], rev_r[1024];
+    uint16_t rev_pos;
+    uint16_t rev_tail_frames;
+    uint8_t reverb_wet, reverb_decay;
 };
 
 struct rvn_audio_area_playlist {
@@ -92,12 +100,28 @@ enum rvn_audio_err rvn_audio_stream_open_ogg_mem(struct rvn_audio_stream *s, con
 enum rvn_audio_err rvn_audio_stream_open_mp3_mem(struct rvn_audio_stream *s, const uint8_t *buf, size_t len, int loop);
 enum rvn_audio_err rvn_audio_stream_seek(struct rvn_audio_stream *s, uint32_t frame);
 uint32_t rvn_audio_stream_read(struct rvn_audio_stream *s, int16_t *out_stereo, uint32_t frames);
+/* Use the audio device lock when accessing a buffer shared with its callback. */
+struct rvn_audio_movie_buf *rvn_audio_movie_buf_create(uint32_t capacity_frames);
+void rvn_audio_movie_buf_destroy(struct rvn_audio_movie_buf **b);
+void rvn_audio_movie_buf_clear(struct rvn_audio_movie_buf *b);
+size_t rvn_audio_movie_buf_queued(const struct rvn_audio_movie_buf *b);
+/* Consume complete source frames. Return 0 on success or -1 on invalid arguments. */
+int rvn_audio_movie_buf_push(struct rvn_audio_movie_buf *b, const uint8_t *pcm, size_t len,
+                            uint32_t src_rate, uint8_t channels, uint8_t bits);
+void rvn_audio_compute_spatial(int32_t dx, int32_t dy, int32_t max_dist, uint8_t base_gain,
+                               uint8_t *out_gain, int8_t *out_pan);
+void rvn_audio_eax_reverb_params(int32_t eax_env, uint8_t *out_wet, uint8_t *out_decay);
 void rvn_audio_mixer_init(struct rvn_audio_mixer *m);
 void rvn_audio_mixer_set_volumes(struct rvn_audio_mixer *m, uint8_t master, uint8_t sfx, uint8_t music);
 enum rvn_audio_err rvn_audio_mixer_play(struct rvn_audio_mixer *m, const struct rvn_audio_clip *clip, uint8_t gain, int8_t pan, int loop, uint32_t *out_id);
 void rvn_audio_mixer_stop(struct rvn_audio_mixer *m, uint32_t voice_id);
 void rvn_audio_mixer_stop_all(struct rvn_audio_mixer *m);
 void rvn_audio_mixer_set_music(struct rvn_audio_mixer *m, struct rvn_audio_stream *music_opt);
+/* The mixer borrows the buffer. Detach it before destroying it. */
+void rvn_audio_mixer_set_movie_buf(struct rvn_audio_mixer *m, struct rvn_audio_movie_buf *b);
+void rvn_audio_mixer_set_reverb(struct rvn_audio_mixer *m, uint8_t wet_pct, uint8_t decay_pct);
+void rvn_audio_mixer_crossfade_music(struct rvn_audio_mixer *m, struct rvn_audio_stream *next_music, uint32_t fade_frames);
+int rvn_audio_mixer_music_fading(const struct rvn_audio_mixer *m);
 void rvn_audio_mixer_render(struct rvn_audio_mixer *m, int16_t *out_stereo, uint32_t frames);
 uint64_t rvn_audio_pcm_digest(const int16_t *pcm, uint32_t frames);
 enum rvn_audio_err rvn_audio_parse_area_playlists(const struct rvn_vfs *module_vfs, const char *area_def_path, struct rvn_audio_area_map *out);

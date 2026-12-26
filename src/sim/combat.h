@@ -33,11 +33,63 @@ enum {
     RVN_CAI_FLYBACK = 0x0020u
 };
 
+enum {
+    RVN_CHARF_UNDEAD = 0x0001u,
+    RVN_CHARF_MAGICAL = 0x0002u,
+    RVN_CHARF_INFRAVISION = 0x0004u,
+    RVN_CHARF_LIGHTBLIND = 0x0008u
+};
+
+enum {
+    RVN_CA_SPECIAL = 0x0001u,
+    RVN_CA_RESPONSE = 0x0002u,
+    RVN_CA_DEATH = 0x0008u,
+    RVN_CA_NOMISS = 0x1000u,
+    RVN_CA_CHAIN = 0x4000u,
+    RVN_CA_AUTOCOMBO = 0x8000u,
+    RVN_CA_FATIGUE = 0x10000u,
+    RVN_CA_ATTACKDOWN = 0x40000u,
+    RVN_CA_ATTACKSTUN = 0x80000u,
+    RVN_CA_MOVING = 0x100000u,
+    RVN_CA_ONETARGET = 0x200000u,
+    RVN_CA_NOPUSH = 0x400000u,
+    RVN_CA_MAGICATTACK = 0x00800000u,
+    RVN_CA_PLAYANIM = 0x01000000u,
+    RVN_CA_INTERACTIVE = 0x02000000u,
+    RVN_CA_WALKMODE = 0x08000000u,
+    RVN_CA_BOWMODE = 0x10000000u,
+    RVN_CA_RUNNING = 0x20000000u,
+    RVN_CA_ACTION = 0x40000000u
+};
+
+enum rvn_mastat {
+    RVN_MASTAT_NONE = 1,
+    RVN_MASTAT_HEALTHLT = 2,
+    RVN_MASTAT_HEALTHGT = 3,
+    RVN_MASTAT_MANALT = 4,
+    RVN_MASTAT_MANAGT = 5
+};
+
+enum {
+    RVN_CF_NOAI = 0x00000004u,
+    RVN_CF_NODIE = 0x00000008u,
+    RVN_CF_ARMORED = 0x00000010u,
+    RVN_CF_FLYING = 0x00000040u,
+    RVN_CF_BOSS = 0x00000080u,
+    RVN_CF_HALFDAMAGE_PHYS = 0x00000100u,
+    RVN_CF_HALFDAMAGE_MAGIC = 0x00000200u,
+    RVN_CF_CASTING_PHASE = 0x00004000u,
+    RVN_CF_INVULNERABLE = 0x00008000u,
+    RVN_CF_NO_STAGGER = 0x00010000u,
+    RVN_CF_MAGIC_IMMUNE = 0x00020000u
+};
+
 struct rvn_combat_rules {
     int32_t health_per_level, health_regen_pct, health_regen_period;
     int32_t fatigue_wait, fatigue_regen, fatigue_per_level;
     int32_t mana_per_level, mana_regen_pct, mana_regen_period;
     int32_t tohit_center, tohit_range_char, tohit_range_plyr, tohit_block, tohit_face;
+    int32_t poison_period, poison_damage, day_length, twilight_len, twilight_steps;
 };
 
 struct rvn_char_impact {
@@ -48,12 +100,16 @@ struct rvn_char_impact {
 
 struct rvn_char_attack {
     char anim_name[32], response_state[32], block_state[32], miss_state[32], death_state[32];
+    char chain_name[32];
     uint32_t flags, weapon_mask;
     int32_t button, block_ticks, impact_tick, next_wait_ticks, chain_expire_ticks;
     int32_t select_min_dist, select_max_dist, hit_min_range, hit_max_range, hit_angle;
     int32_t damage_mod, stamina_cost, attack_skill, weapon_skill, weight_pct, swipe_start, swipe_end;
     uint8_t is_fatigue_attack;
     uint32_t first_impact, impact_count;
+    char spell_name[32];
+    uint8_t mastat_kind;
+    int32_t mastat_val;
 };
 
 struct rvn_char_def {
@@ -68,6 +124,17 @@ struct rvn_char_def {
     int32_t health, fatigue, mana;
     uint8_t has_health, has_fatigue, has_mana;
     uint32_t first_attack, attack_count;
+    int32_t magic_freq_min, magic_freq_max;
+    uint8_t no_paralyze;
+    int32_t sight_min, sight_max, sight_range, sight_angle;
+    int32_t hear_min, hear_max, hear_range;
+    int32_t combat_range_exit;
+    int32_t weapon_type;
+    uint8_t has_weapon_type;
+    int32_t retreat_at_hp, retreat_at_mana, retreat_for_ticks;
+    int32_t bow_wait_ticks;
+    int32_t armor_val, defense_mod, attack_mod, poison_chance;
+    int32_t walk_speed, run_speed, combat_walk_speed;
 };
 
 struct rvn_char_catalog {
@@ -102,10 +169,21 @@ struct rvn_combatant {
     enum rvn_combat_state state;
     uint32_t state_tick, state_duration, active_attack;
     uint8_t combo_step, hit_resolved;
+    uint8_t last_was_playanim, active_is_playanim;
+    int16_t knockback_dx, knockback_dy;
+    uint8_t knockback_ticks;
     uint32_t regen_tick, stamina_wait_tick;
     uint32_t attacks_started, hits_landed, hits_blocked;
     char anim_state[32];
+    char last_attack[32];
     uint32_t anim_frame;
+    uint32_t boss_flags;
+    uint16_t iced_ticks;
+    uint16_t paralyze_ticks;
+    uint8_t boss_type, boss_phase;
+    int32_t stealth_bonus;
+    uint16_t invis_ticks, shield_ticks, light_ticks;
+    uint8_t hold_block, last_hit_fatal;
 };
 
 void rvn_combat_rules_defaults(struct rvn_combat_rules *r);
@@ -135,6 +213,16 @@ int rvn_combat_can_move(const struct rvn_combatant *c);
 int rvn_combat_start_attack(struct rvn_combatant *att,
                             const struct rvn_char_catalog *chars, uint8_t button,
                             int32_t dist_to_target);
+int rvn_combat_start_attack_rng(struct rvn_combatant *att,
+                                const struct rvn_char_catalog *chars, uint8_t button,
+                                int32_t dist_to_target, struct rvn_rng *rng);
+int rvn_combat_start_named_attack(struct rvn_combatant *att,
+                                  const struct rvn_char_catalog *chars,
+                                  const char *anim_name);
+int rvn_combat_select_magic_attack(const struct rvn_combatant *caster,
+                                  const struct rvn_char_catalog *chars,
+                                  int32_t dist, int walk_mode, struct rvn_rng *rng,
+                                  const struct rvn_char_attack **out_atk);
 int rvn_combat_start_block(struct rvn_combatant *c,
                            const struct rvn_char_catalog *chars, struct rvn_rng *rng);
 void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,

@@ -32,7 +32,9 @@ void rvn_screen_init(struct rvn_screen_mgr *m, int32_t vw, int32_t vh)
 {
     if (!m) return;
     *m = (struct rvn_screen_mgr){ .viewport_w = vw > 0 ? vw : 640, .viewport_h = vh > 0 ? vh : 480,
-        .opts = { .master_vol = 80, .music_vol = 70 }, .stack = { RVN_SCREEN_STARTUP }, .depth = 1,
+        .opts = { .master_vol = 80, .music_vol = 70, .gamma_x100 = 100u,
+                  .violence_level = 2u, .enhanced_gfx = 1u },
+        .stack = { RVN_SCREEN_STARTUP }, .depth = 1,
         .mp_player_name = "Hero", .editor_save_name = "CustomMod" };
     rvn_screen_sync_input_ctx(m);
 }
@@ -114,6 +116,23 @@ static const char *endless_item_label(const struct rvn_screen_mgr *m,
     return label;
 }
 
+static void format_option_label(char *out, size_t cap, const struct rvn_screen_options *opts,
+                                uint32_t item, const char *label)
+{
+    static const char *const violence[] = { "Off", "Low", "Med", "High" };
+    switch (item) {
+    case 0: snprintf(out, cap, "Master Vol: %u%%", (unsigned)opts->master_vol); break;
+    case 1: snprintf(out, cap, "Music Vol: %u%%", (unsigned)opts->music_vol); break;
+    case 2: snprintf(out, cap, "SW Renderer: %s", opts->backend_sw ? "On" : "Off"); break;
+    case 3: snprintf(out, cap, "Show FPS: %s", opts->show_fps ? "On" : "Off"); break;
+    case 4: snprintf(out, cap, "Gamma: %u%%", (unsigned)opts->gamma_x100); break;
+    case 5: snprintf(out, cap, "Violence: %s",
+                     violence[opts->violence_level < 4u ? opts->violence_level : 0u]); break;
+    case 6: snprintf(out, cap, "Enhanced GFX: %s", opts->enhanced_gfx ? "On" : "Classic"); break;
+    default: copy_str(out, cap, label); break;
+    }
+}
+
 uint32_t rvn_screen_items(const struct rvn_screen_mgr *m, struct rvn_screen_item *out, uint32_t cap)
 {
     static const char *const labels[RVN_SCREEN_COUNT][10] = {
@@ -121,7 +140,8 @@ uint32_t rvn_screen_items(const struct rvn_screen_mgr *m, struct rvn_screen_item
         [RVN_SCREEN_MAIN_MENU] = { "New Game", "Load Game", "Multiplayer", "Map Editor", "Options", "Credits", "Quit" },
         [RVN_SCREEN_NEW_GAME] = { "Start", "Back" },
         [RVN_SCREEN_LOAD_SAVE] = { "Slot 1", "Slot 2", "Slot 3", "Slot 4", "Back" },
-        [RVN_SCREEN_OPTIONS] = { "Master Vol", "Music Vol", "SW Renderer", "Show FPS", "Back" },
+        [RVN_SCREEN_OPTIONS] = { "Master Vol", "Music Vol", "SW Renderer", "Show FPS",
+            "Gamma", "Violence", "Enhanced GFX", "Back" },
         [RVN_SCREEN_CREDITS] = { "Back" },
         [RVN_SCREEN_LOADING] = { "Continue" },
         [RVN_SCREEN_PAUSE] = { "Resume", "Inventory", "Spells", "Map", "Save Game", "Load Game", "Options", "Main Menu", "Quit" },
@@ -179,7 +199,10 @@ uint32_t rvn_screen_items(const struct rvn_screen_mgr *m, struct rvn_screen_item
             .rect = { (vw - w) / 2, y0 + (int32_t)i * step, w, h },
             .tag = i, .enabled = 1,
         };
-        copy_str(out[i].label, sizeof out[i].label, label);
+        if (id == RVN_SCREEN_OPTIONS)
+            format_option_label(out[i].label, sizeof out[i].label, &m->opts, i, label);
+        else
+            copy_str(out[i].label, sizeof out[i].label, label);
     }
     return n;
 }
@@ -301,6 +324,17 @@ static int activate_focused(struct rvn_screen_mgr *m)
         else if (f == 1) m->opts.music_vol = step_vol(m->opts.music_vol);
         else if (f == 2) m->opts.backend_sw ^= 1;
         else if (f == 3) m->opts.show_fps ^= 1;
+        else if (f == 4) {
+            switch (m->opts.gamma_x100) {
+            case 80u: m->opts.gamma_x100 = 100u; break;
+            case 100u: m->opts.gamma_x100 = 120u; break;
+            case 120u: m->opts.gamma_x100 = 140u; break;
+            case 140u: m->opts.gamma_x100 = 80u; break;
+            default: m->opts.gamma_x100 = 100u; break;
+            }
+        }
+        else if (f == 5) m->opts.violence_level = (uint8_t)((m->opts.violence_level + 1u) % 4u);
+        else if (f == 6) m->opts.enhanced_gfx ^= 1u;
         else return pop_or_main(m);
         ++m->transitions; return 1;
     case RVN_SCREEN_LOADING: return rvn_screen_replace(m, RVN_SCREEN_GAMEPLAY) == 0;
@@ -411,6 +445,34 @@ int rvn_screen_handle_cmd(struct rvn_screen_mgr *m, const struct rvn_cmd *cmd)
         if (id == RVN_SCREEN_MAIN_MENU) return rvn_screen_push(m, RVN_SCREEN_CONFIRM) == 0;
         if (id == RVN_SCREEN_ERROR) return rvn_screen_replace(m, RVN_SCREEN_MAIN_MENU) == 0;
         return 0;
+    }
+    if (id == RVN_SCREEN_OPTIONS && cmd->action == RVN_ACT_MOVE_X) {
+        int value = cmd->value;
+        int hold = cmd->edge == RVN_EDGE_HOLD;
+        if (cmd->edge == RVN_EDGE_RELEASE || !value || (hold && value > -4000 && value < 4000)) {
+            m->stick_latch_x = 0;
+            return 0;
+        }
+        int dir = value > 0 ? 1 : -1;
+        if (hold && ((value >= -8000 && value <= 8000) || m->stick_latch_x == dir)) return 0;
+        m->stick_latch_x = (int8_t)dir;
+        uint32_t focus = m->focus[m->depth - 1u];
+        if (focus == 0u || focus == 1u) {
+            uint8_t *vol = focus == 0u ? &m->opts.master_vol : &m->opts.music_vol;
+            int next = (int)*vol + dir * 10;
+            *vol = (uint8_t)(next < 0 ? 0 : next > 100 ? 100 : next);
+        } else if (focus == 4u) {
+            int next = (int)m->opts.gamma_x100 + dir * 10;
+            m->opts.gamma_x100 = (uint8_t)(next < 60 ? 60 : next > 180 ? 180 : next);
+        } else if (focus == 5u) {
+            int next = (int)m->opts.violence_level + dir;
+            m->opts.violence_level = (uint8_t)(next < 0 ? 0 : next > 3 ? 3 : next);
+        } else if (focus == 6u) {
+            m->opts.enhanced_gfx ^= 1u;
+        } else {
+            return 0;
+        }
+        return 1;
     }
     if (cmd->action != RVN_ACT_MOVE_Y) return 0;
 
@@ -560,6 +622,9 @@ void rvn_screen_hash(const struct rvn_screen_mgr *m, struct rvn_hash *h) {
     rvn_hash_u32(h, m->opts.music_vol);
     rvn_hash_u32(h, m->opts.backend_sw);
     rvn_hash_u32(h, m->opts.show_fps);
+    rvn_hash_u32(h, m->opts.gamma_x100);
+    rvn_hash_u32(h, m->opts.violence_level);
+    rvn_hash_u32(h, m->opts.enhanced_gfx);
     rvn_hash_u64(h, m->transitions);
     enum rvn_screen_id id = rvn_screen_current(m);
     if (id >= RVN_SCREEN_ENDLESS_SETUP && id < RVN_SCREEN_COUNT) {

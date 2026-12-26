@@ -36,7 +36,11 @@ struct rvn_screen_item {
     uint32_t tag;
     int enabled;
 };
-struct rvn_screen_options { uint8_t master_vol, music_vol, backend_sw, show_fps; };
+struct rvn_screen_options {
+    uint8_t master_vol, music_vol, backend_sw, show_fps;
+    uint8_t gamma_x100, violence_level;
+    uint8_t enhanced_gfx;
+};
 
 /* Owns the screen stack, per-screen focus, and UI state. */
 struct rvn_screen_mgr {

@@ -17,6 +17,7 @@
 static const uint8_t spell_text[] =
     "#define DT_BURN 7\n#define DT_POISON 9\n#define TP_BASIC 3\n"
     "SPELL \"Bolt\"\nBEGIN\nDAMAGETYPE DT_BURN\n"
+    "DESCRIPTION \"Hurls a bolt of flame\"\nSTATLINE \"Fire damage\"\n"
     "VARIANT \"Fire Flash\", TP_BASIC, \"LI\", \"\", 10, 5, 15, 20, 1, 0, 0, 0\n"
     "CONTROLDATA\nBEGIN\nPATTERN \"circle\"\nRADIUS 4\nHITTARGET\nFOLLOW\n"
     "IMAGERY \"magic\\fireflash.i3d\"\nDURATION 45\nPOS 10 -5 24\nONCASTER\nATTACH\nPLAY \"fire\"\n"
@@ -79,6 +80,14 @@ static void synthetic(void)
     CHECK(rvn_spell_catalog_load_buf(spell_text, sizeof spell_text - 1, &copy) == 0);
     CHECK(cat.spell_count == 2 && cat.variant_count == 3);
     CHECK(rvn_spell_catalog_hash(&cat) == rvn_spell_catalog_hash(&copy));
+    CHECK(strcmp(cat.spells[0].description, "Hurls a bolt of flame") == 0 &&
+          strcmp(cat.spells[0].statline, "Fire damage") == 0);
+    copy.spells[0].description[0] = 'h';
+    CHECK(rvn_spell_catalog_hash(&cat) != rvn_spell_catalog_hash(&copy));
+    copy.spells[0].description[0] = cat.spells[0].description[0];
+    copy.spells[0].statline[0] = 'f';
+    CHECK(rvn_spell_catalog_hash(&cat) != rvn_spell_catalog_hash(&copy));
+    copy.spells[0].statline[0] = cat.spells[0].statline[0];
     CHECK(cat.spells[0].damage_type == 7 && cat.variants[0].variant_type == 3);
     const struct rvn_spell_variant *fire_flash = &cat.variants[0];
     CHECK(strcmp(fire_flash->pattern, "circle") == 0 && fire_flash->radius == 4);

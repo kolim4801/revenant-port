@@ -7,6 +7,9 @@
 
 #include "core/core.h"
 
+struct rvn_char_def;
+struct rvn_walkmap;
+
 /* Identifies the AI component. */
 const char *rvn_ai_component(void);
 
@@ -95,6 +98,33 @@ struct rvn_ai_decision {
 
 /* Set default profile values. */
 void rvn_ai_profile_defaults(struct rvn_ai_profile *p);
+
+/* Populate a profile from the simulation's character catalog. */
+void rvn_ai_profile_from_char_def(const struct rvn_char_def *def, struct rvn_ai_profile *out);
+
+/* Test terrain occlusion between two points using a bounded walkmap ray. */
+int rvn_ai_has_walkmap_los(const struct rvn_walkmap *wm,
+                           int32_t x0, int32_t y0, int32_t z0,
+                           int32_t x1, int32_t y1, int32_t z1);
+
+/* Test retail sight and hearing thresholds for a target. */
+int rvn_ai_retail_can_see(const struct rvn_char_def *def,
+                          int32_t ax, int32_t ay, int32_t az, uint8_t face_256,
+                          int32_t tx, int32_t ty, int32_t tz,
+                          int32_t target_light_vis, int target_invisible,
+                          const struct rvn_walkmap *wm_opt);
+int rvn_ai_retail_can_hear(const struct rvn_char_def *def,
+                           int32_t ax, int32_t ay, int32_t az,
+                           int32_t tx, int32_t ty, int32_t tz,
+                           int32_t target_noise, int target_invisible);
+
+/* Convert a retail centisecond interval to an inclusive tick interval and roll it. */
+uint32_t rvn_ai_retail_freq_ticks(int32_t min_cs, int32_t max_cs, uint32_t sim_hz,
+                                  struct rvn_rng *rng);
+
+/* Return the retail sidestep direction for a blocking NPC. */
+int rvn_ai_flank_strafe_dir(int32_t ax, int32_t ay, int32_t tx, int32_t ty,
+                            int32_t bx, int32_t by);
 
 /* Parse the named profile from a character definition buffer. Returns 0 on success and -1 on failure. */
 int rvn_ai_profile_parse_char_def(const uint8_t *buf, size_t len,

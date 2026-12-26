@@ -41,6 +41,22 @@ static uint64_t perf_ns(void)
          c % freq * UINT64_C(1000000000) / freq;
 }
 
+static void precise_sleep_until(uint64_t t0, uint64_t target_rel_ns)
+{
+  while (!g_plat.quit_requested) {
+    const uint64_t now = perf_ns() - t0;
+    if (now >= target_rel_ns)
+      break;
+    const uint64_t rem = target_rel_ns - now;
+    if (rem > UINT64_C(2000000)) {
+      uint64_t ms = (rem - UINT64_C(1500000)) / UINT64_C(1000000);
+      if (ms < 1u)
+        ms = 1u;
+      SDL_Delay((Uint32)(ms > 100u ? 100u : ms));
+    }
+  }
+}
+
 struct rvn_mutex *rvn_mutex_create(void)
 {
   return (struct rvn_mutex *)SDL_CreateMutex();
@@ -79,6 +95,12 @@ void rvn_cond_signal(struct rvn_cond *c)
 {
   if (c)
     (void)SDL_CondSignal((SDL_cond *)c);
+}
+
+void rvn_cond_broadcast(struct rvn_cond *c)
+{
+  if (c)
+    (void)SDL_CondBroadcast((SDL_cond *)c);
 }
 
 void rvn_cond_wait(struct rvn_cond *c, struct rvn_mutex *m)
@@ -132,7 +154,7 @@ int rvn_platform_boot(const struct rvn_app_settings *cfg, int headless,
   }
   g_plat.sdl_inited = 1;
 
-  g_plat.win_flags = SDL_WINDOW_RESIZABLE |
+  g_plat.win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
                      (cfg->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
   /* Probe GL before creating the window: the GLES2 present path (L0-3) needs
    * SDL_WINDOW_OPENGL from creation. The ES profile must be set first — the
@@ -231,6 +253,27 @@ void rvn_platform_request_quit(void)
   g_plat.quit_requested = 1;
 }
 
+static uint32_t window_present_rate(uint32_t present_hz)
+{
+  if (present_hz != 0u)
+    return present_hz > 240u ? 240u : present_hz;
+
+  if (g_plat.win) {
+    SDL_DisplayMode mode;
+    const int di = SDL_GetWindowDisplayIndex(g_plat.win);
+    if (di >= 0 && SDL_GetCurrentDisplayMode(di, &mode) == 0 &&
+        mode.refresh_rate > 0) {
+      const uint32_t hz = (uint32_t)mode.refresh_rate;
+      if (hz < 60u)
+        return 60u;
+      if (hz > 144u)
+        return 144u;
+      return hz;
+    }
+  }
+  return 60u;
+}
+
 int rvn_platform_run_loop(const struct rvn_loop_cfg *cfg)
 {
   struct rvn_tick_clock clk;
@@ -254,10 +297,12 @@ int rvn_platform_run_loop(const struct rvn_loop_cfg *cfg)
         cfg->on_tick(clk.tick_index - 1, cfg->ud);
         if (g_plat.quit_requested)
           break;
-        /* Headless presents too (L0-3): same callback, same tick stamp —
+        /* Headless presents too (L0-3): one callback per tick —
          * the dummy/null backend keeps it side-effect-free while ctest and
          * board smoke runs exercise the compose+present path every tick. */
-        if (cfg->on_present)
+        if (cfg->on_present_interp)
+          cfg->on_present_interp(clk.tick_index - 1, 1.0f, cfg->ud);
+        else if (cfg->on_present)
           cfg->on_present(clk.tick_index - 1, cfg->ud);
         if (g_plat.quit_requested)
           break;
@@ -273,14 +318,16 @@ int rvn_platform_run_loop(const struct rvn_loop_cfg *cfg)
     return 0;
   }
 
-  /* Windowed: pace against the SDL performance counter; present and sleep
-   * only while ahead of the next deadline. The clock input is relative to
-   * loop start — the counter's boot-time offset must never read as a tick
-   * backlog, or the loop would catch up forever and never present. */
+  /* Windowed: pace against the SDL performance counter. Measure from loop
+   * start so the counter's boot-time offset cannot read as a tick backlog. */
   {
-    uint64_t t0 = perf_ns();
+    const uint64_t present_step_ns = cfg->on_present_interp
+        ? UINT64_C(1000000000) / window_present_rate(cfg->present_rate) : 0;
+    const uint64_t tick_step_ns = UINT64_C(1000000000) / cfg->tick_rate;
+    uint64_t next_present_ns = 0;
+    const uint64_t t0 = perf_ns();
 
-    for (;;) {
+    while (!g_plat.quit_requested) {
       uint64_t now;
       uint32_t ran = 0;
 
@@ -310,6 +357,35 @@ int rvn_platform_run_loop(const struct rvn_loop_cfg *cfg)
                 "tick catch-up limit hit — schedule resampled, backlog dropped");
         rvn_tick_clock_resample(&clk, perf_ns() - t0);
       }
+      if (cfg->on_present_interp) {
+        now = perf_ns() - t0;
+        if (clk.tick_index > 0 && now >= next_present_ns) {
+          const uint64_t tick_start = clk.next_deadline >= tick_step_ns
+              ? clk.next_deadline - tick_step_ns : 0;
+          float alpha = 1.0f;
+          if (now <= tick_start)
+            alpha = 0.0f;
+          else if (now < clk.next_deadline && tick_step_ns > 0)
+            alpha = (float)((double)(now - tick_start) / (double)tick_step_ns);
+          if (alpha < 0.0f)
+            alpha = 0.0f;
+          if (alpha > 1.0f)
+            alpha = 1.0f;
+
+          const uint64_t present_start = now;
+          cfg->on_present_interp(clk.tick_index - 1, alpha, cfg->ud);
+          if (g_plat.quit_requested)
+            return 0;
+          now = perf_ns() - t0;
+          /* Anchor to the start to avoid half-rate vsync and catch-up bursts. */
+          next_present_ns = present_start + present_step_ns;
+        }
+        uint64_t sleep_target = clk.next_deadline;
+        if (clk.tick_index > 0 && next_present_ns < sleep_target)
+          sleep_target = next_present_ns;
+        precise_sleep_until(t0, sleep_target);
+        continue;
+      }
       if (now >= clk.next_deadline)
         continue; /* behind schedule: skip present, keep catching up */
       /* Present the state of the tick that last ran; before tick 0 there is
@@ -318,13 +394,8 @@ int rvn_platform_run_loop(const struct rvn_loop_cfg *cfg)
         cfg->on_present(clk.tick_index - 1, cfg->ud);
       if (g_plat.quit_requested)
         return 0;
-      /* Ticks/present consumed wall time — re-measure before sleeping, or
-       * the callback durations would push the next tick past its deadline. */
-      now = perf_ns() - t0;
-      if (now >= clk.next_deadline)
-        continue; /* present overran the deadline: skip sleeping */
-      SDL_Delay(
-          (Uint32)((clk.next_deadline - now + 999999) / UINT64_C(1000000)));
+      precise_sleep_until(t0, clk.next_deadline);
     }
   }
+  return 0;
 }

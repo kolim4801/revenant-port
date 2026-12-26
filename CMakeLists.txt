@@ -2,7 +2,7 @@
 # revenantport build: C11, CMake + Ninja, family warn level.
 # The src/ tree mirrors MASTER-PLAN §6 1:1 — one static lib per component.
 cmake_minimum_required(VERSION 3.20)
-project(revenantport VERSION 0.2.1 LANGUAGES C)
+project(revenantport VERSION 1.0.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -30,6 +30,7 @@ endforeach()
 
 # L0-6 coop session layer lives beside the sim core (MASTER-PLAN §5/§6).
 target_sources(rvn_sim PRIVATE src/sim/coop.c src/sim/world.c src/sim/catalog.c src/sim/walkmap.c
+    src/sim/boss.c
     src/sim/combat.c
     src/sim/spell.c
     src/sim/item.c

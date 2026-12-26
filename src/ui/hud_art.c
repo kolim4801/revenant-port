@@ -5,13 +5,19 @@
 #include "render/actor3d.h"
 #include "render/render.h"
 #include "sim/coop.h"
+#include "sim/catalog.h"
+#include "sim/item.h"
+#include "sim/spell.h"
+#include "sim/walkmap.h"
 #include "ui/screen.h"
 #include "ui/ui.h"
 #include "vfs/vfs.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define HUD_ART_PI 3.14159265358979323846f
 #define HUD_PAPERDOLL_W 128u
@@ -27,10 +33,14 @@ struct rvn_hud_art {
   struct rvn_hud_sprite menu_bg;
   struct rvn_hud_sprite load_bg;
   struct rvn_hud_sprite load_bar;
+  struct rvn_hud_sprite buysell_bg;
   struct rvn_hud_sprite menu_hover[5];
   struct rvn_hud_sprite menu_norm[5];
   struct rvn_hud_sprite bottombar;
   struct rvn_hud_sprite orb_socket;
+  struct rvn_hud_sprite statspane, spellpane, automap_bg, scroll_bg, death_bg;
+  struct rvn_hud_sprite ingame_menu_tex, save_menu_tex, load_menu_tex, options_menu_tex;
+  struct rvn_hud_sprite spell_icons[54];
   struct rvn_hud_sprite equippane;
   struct rvn_hud_sprite equip_slots[11];
   struct rvn_hud_sprite sidepane;
@@ -56,6 +66,9 @@ struct rvn_hud_art {
   uint32_t paperdoll_cached_bucket;
   uint8_t paperdoll_cached_armed;
   uint8_t paperdoll_cached_valid;
+  uint32_t paperdoll_gear_hash;
+  struct hud_item_icon { char path[128]; uint8_t rgba[24u * 24u * 4u]; uint8_t valid, tried; } item_icons[64];
+  uint32_t item_icon_cursor;
   uint8_t target_portrait_rgba[30u * 30u * 4u];
   char target_portrait_path[128];
   uint8_t target_portrait_valid;
@@ -75,6 +88,8 @@ static void free_sprite(struct rvn_hud_sprite *sp)
 static void reset_art_assets(struct rvn_hud_art *art)
 {
   art->paperdoll_cached_valid = 0;
+  memset(art->item_icons, 0, sizeof art->item_icons);
+  art->item_icon_cursor = 0;
   art->target_portrait_valid = 0;
   art->target_portrait_path[0] = '\0';
   art->speaker_portrait_valid = 0;
@@ -82,12 +97,18 @@ static void reset_art_assets(struct rvn_hud_art *art)
   free_sprite(&art->menu_bg);
   free_sprite(&art->load_bg);
   free_sprite(&art->load_bar);
+  free_sprite(&art->buysell_bg);
   for (unsigned i = 0; i < 5u; ++i) {
     free_sprite(&art->menu_hover[i]);
     free_sprite(&art->menu_norm[i]);
   }
   free_sprite(&art->bottombar);
   free_sprite(&art->orb_socket);
+  free_sprite(&art->statspane); free_sprite(&art->spellpane);
+  free_sprite(&art->automap_bg); free_sprite(&art->scroll_bg); free_sprite(&art->death_bg);
+  free_sprite(&art->ingame_menu_tex); free_sprite(&art->save_menu_tex);
+  free_sprite(&art->load_menu_tex); free_sprite(&art->options_menu_tex);
+  for (unsigned i = 0; i < 54u; ++i) free_sprite(&art->spell_icons[i]);
   free_sprite(&art->equippane);
   for (unsigned i = 0; i < 11u; ++i)
     free_sprite(&art->equip_slots[i]);
@@ -182,22 +203,11 @@ static void decode_multi(const struct rvn_vfs *vfs, const char *path,
 
 /* Retail UI 0x104 sprites use RGB565 plus a separate, tightly packed A5 plane.
  * Keep this interpretation local: other CGSR consumers use different formats. */
-static int decode_cgsr_bm_565_a5(const struct rvn_vfs *vfs, const char *path,
-                                 uint32_t bm_idx, struct rvn_hud_sprite *out)
+static int decode_parsed_565_a5(const struct rvn_cgsr *cp, uint32_t bm_idx,
+                                 struct rvn_hud_sprite *out)
 {
-  uint8_t *raw = NULL;
-  size_t len = 0;
-  if (!vfs || !path || !out ||
-      rvn_vfs_read(vfs, path, 8u << 20, &raw, &len) != RVN_VFS_OK)
-    return -1;
-  struct rvn_cgsr c;
-  rvn_cgsr_init(&c);
-  const enum rvn_cgsr_err err = rvn_cgsr_parse(raw, len, &c);
-  free(raw);
-  if (err != RVN_CGSR_OK || !c.bitmaps || bm_idx >= c.n_offsets) {
-    rvn_cgsr_free(&c);
-    return -1;
-  }
+  if (!cp || !cp->bitmaps || bm_idx >= cp->n_offsets) return -1;
+  const struct rvn_cgsr c = *cp;
   const struct rvn_cgsr_bitmap *bm = &c.bitmaps[bm_idx];
   const uint32_t w = bm->width, h = bm->height;
   const size_t pixels = (size_t)w * h;
@@ -210,12 +220,10 @@ static int decode_cgsr_bm_565_a5(const struct rvn_vfs *vfs, const char *path,
       bm->data_size != row * h || bm->alpha_size < pixels ||
       (uint64_t)bm->data_off + bm->data_size > c.raw_len ||
       (uint64_t)bm->alpha_off + pixels > c.raw_len) {
-    rvn_cgsr_free(&c);
     return -1;
   }
   uint8_t *rgba = malloc(pixels * 4u);
   if (!rgba) {
-    rvn_cgsr_free(&c);
     return -1;
   }
   const uint8_t *data = c.raw + bm->data_off;
@@ -235,8 +243,42 @@ static int decode_cgsr_bm_565_a5(const struct rvn_vfs *vfs, const char *path,
   }
   free_sprite(out);
   *out = (struct rvn_hud_sprite){w, h, bm->regx, bm->regy, rgba};
-  rvn_cgsr_free(&c);
   return 0;
+}
+
+static int decode_cgsr_bm_565_a5(const struct rvn_vfs *vfs, const char *path,
+                                 uint32_t idx, struct rvn_hud_sprite *out)
+{
+  uint8_t *raw = NULL; size_t len = 0;
+  if (!vfs || !path || !out || rvn_vfs_read(vfs, path, 8u << 20, &raw, &len) != RVN_VFS_OK) return -1;
+  struct rvn_cgsr c; rvn_cgsr_init(&c);
+  int ok = rvn_cgsr_parse(raw, len, &c) == RVN_CGSR_OK ? decode_parsed_565_a5(&c, idx, out) : -1;
+  rvn_cgsr_free(&c); free(raw); return ok;
+}
+
+static void load_spell_icons(const struct rvn_vfs *vfs, struct rvn_hud_art *art)
+{
+  uint8_t *raw = NULL; size_t len = 0;
+  if (rvn_vfs_read(vfs, "SpellIcons.dat", 8u << 20, &raw, &len) != RVN_VFS_OK) return;
+  struct rvn_cgsr c; rvn_cgsr_init(&c);
+  if (rvn_cgsr_parse(raw, len, &c) == RVN_CGSR_OK) {
+    for (uint32_t i = 0; i < 54u && i < c.n_offsets; ++i) {
+      struct rvn_hud_sprite *icon = &art->spell_icons[i];
+      if (decode_parsed_565_a5(&c, i, icon) != 0) {
+        uint8_t *rgba = NULL; uint32_t w = 0, h = 0;
+        if (rvn_cgsr_decode_rgba(&c, i, &rgba, &w, &h) != RVN_CGSR_OK || !rgba || !w || !h) {
+          free(rgba);
+          continue;
+        }
+        *icon = (struct rvn_hud_sprite){w, h, c.bitmaps[i].regx, c.bitmaps[i].regy, rgba};
+      }
+      for (size_t j = 0; j < (size_t)icon->w * icon->h; ++j) {
+        uint8_t *p = icon->rgba + j * 4u;
+        if (p[0] >= 190u && p[1] <= 65u && p[2] >= 190u) p[3] = 0u;
+      }
+    }
+  }
+  rvn_cgsr_free(&c); free(raw);
 }
 
 static void key_dark_pixels(struct rvn_hud_sprite *sp, uint8_t thresh)
@@ -316,7 +358,19 @@ int rvn_hud_art_load_vfs(struct rvn_hud_art *art, const struct rvn_vfs *vfs)
     struct rvn_hud_sprite *dst[2] = {&art->load_bg, &art->load_bar};
     decode_multi(vfs, "loadbar.dat", idx, dst, 2);
   }
+  (void)decode_cgsr_bm(vfs, "statspane.dat", 0, &art->statspane);
+  (void)decode_cgsr_bm(vfs, "spellpane.dat", 0, &art->spellpane);
+  (void)decode_cgsr_bm(vfs, "automap.dat", 0, &art->automap_bg);
+  (void)decode_cgsr_bm(vfs, "scroll.dat", 0, &art->scroll_bg);
+  key_dark_pixels(&art->scroll_bg, 8);
+  (void)decode_cgsr_bm(vfs, "death.dat", 0, &art->death_bg);
+  (void)decode_cgsr_bm(vfs, "ingamemenutex.dat", 0, &art->ingame_menu_tex);
+  (void)decode_cgsr_bm(vfs, "savegametex.dat", 0, &art->save_menu_tex);
+  (void)decode_cgsr_bm(vfs, "loadgametex.dat", 0, &art->load_menu_tex);
+  (void)decode_cgsr_bm(vfs, "optionstex.dat", 0, &art->options_menu_tex);
+  load_spell_icons(vfs, art);
   (void)decode_cgsr_bm(vfs, "bottombar.dat", 0, &art->bottombar);
+  (void)decode_cgsr_bm(vfs, "buysell.dat", 0, &art->buysell_bg);
   (void)decode_cgsr_bm_565_a5(vfs, "SpellIcons.dat", 54, &art->orb_socket);
   {
     static const uint32_t idx[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
@@ -350,8 +404,13 @@ int rvn_hud_art_load_vfs(struct rvn_hud_art *art, const struct rvn_vfs *vfs)
 
   if (rvn_ui_font_load_vfs(&art->hud_font, vfs, "sysfont.dat") == 0)
     art->has_hud_font = 1;
-  if (rvn_ui_font_load_vfs(&art->dlg_font, vfs, "sysfont.dat") == 0)
+  if (rvn_ui_font_load_vfs(&art->dlg_font, vfs, "dlgfonts.dat") == 0 &&
+      art->dlg_font.line_height >= 8 && art->dlg_font.line_height <= 16) {
     art->has_dlg_font = 1;
+  } else {
+    rvn_ui_font_free(&art->dlg_font);
+    art->has_dlg_font = rvn_ui_font_load_vfs(&art->dlg_font, vfs, "sysfont.dat") == 0;
+  }
   if (rvn_ui_font_load_vfs(&art->gold_font, vfs, "smallgold.dat") == 0)
     art->has_gold_font = 1;
 
@@ -433,20 +492,18 @@ static void blit_canvas_subrect_ex(const struct hud_canvas *c, const uint8_t *sr
                                    uint32_t sw, uint32_t sh,
                                    uint32_t sx0, uint32_t sy0,
                                    uint32_t rw, uint32_t rh,
-                                   int32_t x640, int32_t y480, uint32_t clip_w,
-                                   int flip_x)
+                                   struct rvn_screen_rect dst, int flip_x,
+                                   uint8_t alpha)
 {
   struct rvn_frame *fb = c->fb;
-  if (!fb || !fb->px || !src || !rw || !rh || !clip_w ||
+  if (!fb || !fb->px || !src || !rw || !rh || !alpha ||
       sx0 >= sw || sy0 >= sh || rw > sw - sx0 || rh > sh - sy0)
     return;
-  if (clip_w > rw)
-    clip_w = rw;
 
-  const int32_t dx0 = canvas_x(c, x640);
-  const int32_t dy0 = canvas_y(c, y480);
-  const int32_t dx1 = canvas_x(c, x640 + (int32_t)clip_w);
-  const int32_t dy1 = canvas_y(c, y480 + (int32_t)rh);
+  const int32_t dx0 = canvas_x(c, dst.x);
+  const int32_t dy0 = canvas_y(c, dst.y);
+  const int32_t dx1 = canvas_x(c, dst.x + dst.w);
+  const int32_t dy1 = canvas_y(c, dst.y + dst.h);
   const int32_t dw = dx1 - dx0;
   const int32_t dh = dy1 - dy0;
   if (dw <= 0 || dh <= 0)
@@ -459,7 +516,7 @@ static void blit_canvas_subrect_ex(const struct hud_canvas *c, const uint8_t *sr
   if (x_start >= x_end || y_start >= y_end)
     return;
 
-  const int fast_one_to_one = (dw == (int32_t)clip_w && dh == (int32_t)rh);
+  const int fast_one_to_one = (dw == (int32_t)rw && dh == (int32_t)rh);
   for (int32_t py = y_start; py < y_end; ++py) {
     const uint32_t sy = fast_one_to_one ? (uint32_t)(py - dy0) :
         (uint32_t)(((int64_t)(py - dy0) * rh) / dh);
@@ -467,10 +524,10 @@ static void blit_canvas_subrect_ex(const struct hud_canvas *c, const uint8_t *sr
     uint8_t *row_dst = fb->px + (size_t)py * fb->w * 4u;
     for (int32_t px = x_start; px < x_end; ++px) {
       const uint32_t lx = fast_one_to_one ? (uint32_t)(px - dx0) :
-          (uint32_t)(((int64_t)(px - dx0) * clip_w) / dw);
-      const uint32_t sx = flip_x ? (clip_w - 1u - lx) : lx;
+          (uint32_t)(((int64_t)(px - dx0) * rw) / dw);
+      const uint32_t sx = flip_x ? (rw - 1u - lx) : lx;
       const uint8_t *s = row_src + (size_t)sx * 4u;
-      const uint32_t a = s[3];
+      const uint32_t a = alpha == 255u ? s[3] : (s[3] * alpha + 127u) / 255u;
       if (!a)
         continue;
       uint8_t *d = row_dst + (size_t)px * 4u;
@@ -493,7 +550,12 @@ static void blit_canvas_subrect(const struct hud_canvas *c, const uint8_t *src,
                                uint32_t rw, uint32_t rh,
                                int32_t x640, int32_t y480, uint32_t clip_w)
 {
-  blit_canvas_subrect_ex(c, src, sw, sh, sx0, sy0, rw, rh, x640, y480, clip_w, 0);
+  if (clip_w > rw)
+    clip_w = rw;
+  if (sx0 >= sw || rw > sw - sx0)
+    return;
+  const struct rvn_screen_rect dst = {x640, y480, (int32_t)clip_w, (int32_t)rh};
+  blit_canvas_subrect_ex(c, src, sw, sh, sx0, sy0, clip_w, rh, dst, 0, 255);
 }
 
 static void blit_rgba_subrect(struct rvn_frame *fb, const uint8_t *src,
@@ -503,7 +565,7 @@ static void blit_rgba_subrect(struct rvn_frame *fb, const uint8_t *src,
                                int32_t x640, int32_t y480, uint32_t clip_w)
 {
   const struct hud_canvas c = hud_full_canvas(fb);
-  blit_canvas_subrect_ex(&c, src, sw, sh, sx0, sy0, rw, rh, x640, y480, clip_w, 0);
+  blit_canvas_subrect(&c, src, sw, sh, sx0, sy0, rw, rh, x640, y480, clip_w);
 }
 
 static void blit_rgba_subrect_flipped_x(struct rvn_frame *fb, const uint8_t *src,
@@ -513,7 +575,12 @@ static void blit_rgba_subrect_flipped_x(struct rvn_frame *fb, const uint8_t *src
                                          int32_t x640, int32_t y480, uint32_t clip_w)
 {
   const struct hud_canvas c = hud_full_canvas(fb);
-  blit_canvas_subrect_ex(&c, src, sw, sh, sx0, sy0, rw, rh, x640, y480, clip_w, 1);
+  if (clip_w > rw)
+    clip_w = rw;
+  if (sx0 >= sw || rw > sw - sx0)
+    return;
+  const struct rvn_screen_rect dst = {x640, y480, (int32_t)clip_w, (int32_t)rh};
+  blit_canvas_subrect_ex(&c, src, sw, sh, sx0, sy0, clip_w, rh, dst, 1, 255);
 }
 
 static void blit_canvas_sprite(const struct hud_canvas *c,
@@ -728,24 +795,41 @@ static void hud_draw_prop_text_rect(struct rvn_frame *fb,
   const int32_t scale = rect.h >= 26 && width <= (rect.w - 8) / 2 ? 2 : 1;
   const int32_t limit = (rect.w - 8) / scale;
   char wrapped[256];
-  size_t used = 0;
+  size_t used = 0, line_start = 0, space_pos = 0;
+  const unsigned char *space = NULL;
   int32_t line_w = 0, lines = 1;
   const int32_t max_lines = rect.h / (12 * scale);
   for (const unsigned char *p = (const unsigned char *)txt;
-       *p && used + 2u < sizeof wrapped; ++p) {
+       *p && used + 2u < sizeof wrapped;) {
     const unsigned ch = *p >= 32u && *p <= 126u ? *p : '?';
     const int32_t advance = hud_prop_font[ch - 32u].width + 1;
-    if (*p == '\n' || line_w + advance - 1 > limit) {
-      if (lines >= max_lines)
+    if (*p == '\n' || (line_w && line_w + advance - 1 > limit)) {
+      if (*p == '\n') {
+        ++p;
+      } else if (*p == ' ') {
+        while (used > line_start && wrapped[used - 1u] == ' ') --used;
+        while (*p == ' ') ++p;
+      } else if (space) {
+        p = space;
+        used = space_pos;
+        while (*p == ' ') ++p;
+      }
+      if (!*p || lines >= max_lines)
         break;
       wrapped[used++] = '\n';
+      line_start = used;
       line_w = 0;
+      space = NULL;
       ++lines;
-      if (*p == '\n')
-        continue;
+      continue;
+    }
+    if (*p == ' ' && used > line_start && wrapped[used - 1u] != ' ') {
+      space = p;
+      space_pos = used;
     }
     wrapped[used++] = (char)ch;
     line_w += advance;
+    ++p;
   }
   wrapped[used] = '\0';
   const int32_t text_w = hud_measure_prop_width(wrapped) * scale;
@@ -901,7 +985,22 @@ int rvn_hud_art_draw_screen(const struct rvn_hud_art *art, struct rvn_frame *fb,
     bounds.w = right - bounds.x;
     bounds.h = bottom - bounds.y;
   }
-  rvn_ui_draw_rect(fb, bounds.x, bounds.y, bounds.w, bounds.h, 22, 25, 29, 248);
+  const struct rvn_hud_sprite *panel_tex = NULL;
+  if (cur == RVN_SCREEN_PAUSE)
+    panel_tex = &art->ingame_menu_tex;
+  else if (cur == RVN_SCREEN_LOAD_SAVE)
+    panel_tex = scr->save_mode ? &art->save_menu_tex : &art->load_menu_tex;
+  else if (cur == RVN_SCREEN_OPTIONS)
+    panel_tex = &art->options_menu_tex;
+  if (panel_tex && panel_tex->rgba && panel_tex->w && panel_tex->h) {
+    /* A unit canvas maps the destination directly to framebuffer coordinates. */
+    const struct hud_canvas pixels = {fb, 0, 0, 640, 480};
+    blit_canvas_subrect_ex(&pixels, panel_tex->rgba, panel_tex->w, panel_tex->h,
+                           0, 0, panel_tex->w, panel_tex->h, bounds, 0, 255);
+    rvn_ui_draw_rect(fb, bounds.x, bounds.y, bounds.w, bounds.h, 10, 10, 14, 96);
+  } else {
+    rvn_ui_draw_rect(fb, bounds.x, bounds.y, bounds.w, bounds.h, 22, 25, 29, 248);
+  }
   hud_screen_outline(fb, bounds, 176, 133, 66);
   hud_screen_outline(fb, (struct rvn_screen_rect){bounds.x + 3, bounds.y + 3,
                        bounds.w - 6, bounds.h - 6}, 91, 70, 44);
@@ -945,6 +1044,62 @@ int rvn_hud_art_draw_screen(const struct rvn_hud_art *art, struct rvn_frame *fb,
       bounds.y + bounds.h - 28, bounds.w - 16, 24}, 160, 151, 131,
       "Up/Down: Select   Enter: Confirm   Esc: Back");
   return 0;
+}
+
+int rvn_hud_art_draw_death(const struct rvn_hud_art *art, struct rvn_frame *fb,
+                           const struct rvn_ui_font *font_opt, int32_t focus)
+{
+  (void)font_opt;
+  if (!fb || !fb->px || !fb->w || !fb->h ||
+      fb->w > INT32_MAX || fb->h > INT32_MAX)
+    return -1;
+  const struct hud_canvas c = hud_menu_canvas(fb);
+  if (art && art->death_bg.rgba)
+    blit_canvas_subrect_ex(&c, art->death_bg.rgba, art->death_bg.w, art->death_bg.h,
+                           0, 0, art->death_bg.w, art->death_bg.h,
+                           (struct rvn_screen_rect){0, 0, 640, 480}, 0, 255);
+  else
+    hud_canvas_rect(&c, 0, 0, 640, 480, 24, 6, 8, 255);
+  hud_canvas_rect(&c, 160, 286, 320, 160, 10, 8, 12, 170);
+  hud_draw_prop_text_rect(fb, (struct rvn_screen_rect){
+      canvas_x(&c, 160), canvas_y(&c, 294),
+      canvas_x(&c, 480) - canvas_x(&c, 160),
+      canvas_y(&c, 322) - canvas_y(&c, 294)}, 255, 196, 132, "You Have Died");
+  static const char *const labels[] = {
+    "Respawn at Keep", "Load Saved Game", "Quit to Main Menu"
+  };
+  for (int32_t i = 0; i < 3; ++i) {
+    const int32_t y = 330 + i * 36;
+    struct rvn_screen_item item = {.rect = {
+      canvas_x(&c, 212), canvas_y(&c, y),
+      canvas_x(&c, 428) - canvas_x(&c, 212),
+      canvas_y(&c, y + 28) - canvas_y(&c, y)}, .enabled = 1};
+    snprintf(item.label, sizeof item.label, "%s", labels[i]);
+    hud_screen_button(fb, &item, i == focus);
+  }
+  return 0;
+}
+
+int32_t rvn_hud_art_death_hit(uint32_t fb_w, uint32_t fb_h,
+                              int32_t fb_x, int32_t fb_y)
+{
+  if (!fb_w || !fb_h || fb_x < 0 || fb_y < 0 ||
+      (uint32_t)fb_x >= fb_w || (uint32_t)fb_y >= fb_h)
+    return -1;
+  int64_t w = fb_w, h = fb_h;
+  if (w * 3 > h * 4)
+    w = h * 4 / 3;
+  else
+    h = w * 3 / 4;
+  const int64_t x = ((int64_t)fb_w - w) / 2;
+  const int64_t y = ((int64_t)fb_h - h) / 2;
+  for (int32_t i = 0; i < 3; ++i) {
+    const int64_t top = 330 + i * 36;
+    if (fb_x >= x + 212 * w / 640 && fb_x < x + 428 * w / 640 &&
+        fb_y >= y + top * h / 480 && fb_y < y + (top + 28) * h / 480)
+      return i;
+  }
+  return -1;
 }
 
 int rvn_hud_art_draw_menu(const struct rvn_hud_art *art, struct rvn_frame *fb,
@@ -1078,28 +1233,49 @@ static void render_bust_portrait(struct rvn_actor3d_cache *actor3d,
   if (x0 + side > 96) x0 = 96 - side;
   if (y0 + side > 96) y0 = 96 - side;
 
+  static const float backdrop[3] = {12.0f, 10.0f, 14.0f};
   for (uint32_t py = 0; py < 30u; ++py) {
-    const uint32_t sy = (uint32_t)y0 + (py * (uint32_t)side) / 30u;
+    const float fy0 = (float)y0 + ((float)py * (float)side) / 30.0f;
+    const float fy1 = (float)y0 + ((float)(py + 1u) * (float)side) / 30.0f;
+    const int32_t sy0 = (int32_t)fmaxf(0.0f, floorf(fy0));
+    const int32_t sy1 = (int32_t)fminf(96.0f, ceilf(fy1));
     for (uint32_t px = 0; px < 30u; ++px) {
-      const uint32_t sx = (uint32_t)x0 + (px * (uint32_t)side) / 30u;
-      const uint8_t *s = buf + ((size_t)sy * 96u + sx) * 4u;
       uint8_t *d = dst_rgba + ((size_t)py * 30u + px) * 4u;
       const float dx = (float)px - 14.5f;
       const float dy = (float)py - 14.5f;
-      if (dx * dx + dy * dy > 14.5f * 14.5f) {
+      const float r = sqrtf(dx*dx + dy*dy);
+      if (r >= 14.8f) {
         d[0] = d[1] = d[2] = d[3] = 0u;
         continue;
       }
-      if (s[3] >= 128u) {
-        const uint32_t r = ((uint32_t)s[0] * 135u) / 100u;
-        const uint32_t g = ((uint32_t)s[1] * 135u) / 100u;
-        const uint32_t b = ((uint32_t)s[2] * 135u) / 100u;
-        d[0] = (uint8_t)(r > 255u ? 255u : r);
-        d[1] = (uint8_t)(g > 255u ? 255u : g);
-        d[2] = (uint8_t)(b > 255u ? 255u : b);
-        d[3] = 255u;
-      } else {
-        d[0] = 12u; d[1] = 10u; d[2] = 14u; d[3] = 255u;
+      const float fx0 = (float)x0 + ((float)px * (float)side) / 30.0f;
+      const float fx1 = (float)x0 + ((float)(px + 1u) * (float)side) / 30.0f;
+      const int32_t sx0 = (int32_t)fmaxf(0.0f, floorf(fx0));
+      const int32_t sx1 = (int32_t)fminf(96.0f, ceilf(fx1));
+      float sum[3] = {0.0f};
+      for (int32_t sy = sy0; sy < sy1; ++sy) {
+        const float wy = fminf(fy1, (float)(sy + 1)) - fmaxf(fy0, (float)sy);
+        for (int32_t sx = sx0; sx < sx1; ++sx) {
+          const uint8_t *s = buf + ((size_t)sy * 96u + (size_t)sx) * 4u;
+          if (s[3] < 128u)
+            continue;
+          const float wx = fminf(fx1, (float)(sx + 1)) - fmaxf(fx0, (float)sx);
+          const float weight = wx * wy * ((float)s[3] / 255.0f);
+          for (unsigned k = 0; k < 3u; ++k) {
+            const float foreground = fminf(255.0f, (float)s[k] * 1.35f);
+            sum[k] += weight * (foreground - backdrop[k]);
+          }
+        }
+      }
+      const float area = (fx1 - fx0) * (fy1 - fy0);
+      for (unsigned k = 0; k < 3u; ++k) {
+        const float color = backdrop[k] + sum[k] / area;
+        d[k] = (uint8_t)lroundf(fminf(255.0f, fmaxf(0.0f, color)));
+      }
+      d[3] = 255u;
+      if (r > 13.5f) {
+        const float alpha = 255.0f * (14.8f - r) / (14.8f - 13.5f);
+        d[3] = (uint8_t)lroundf(fminf(255.0f, fmaxf(0.0f, alpha)));
       }
     }
   }
@@ -1118,6 +1294,303 @@ static void update_target_portrait(struct rvn_hud_art *art,
                        art->target_portrait_rgba, &art->target_portrait_valid);
 }
 
+static const int16_t hud_equip_xy[11][2] = {
+  {583, 6}, {596, 55}, {596, 199}, {456, 103}, {596, 103},
+  {526, 29}, {456, 199}, {456, 55}, {469, 6}, {456, 151}, {596, 151}
+};
+static const uint8_t hud_equip_eqslot[11] = {
+  8,  /* Arrows/Ammo */
+  2,  /* Chest/Shirt */
+  10, /* Boots/Feet */
+  3,  /* Gloves/Gauntlets */
+  4,  /* Primary Weapon */
+  0,  /* Helmet/Head */
+  9,  /* Legs/Pants */
+  1,  /* Neck/Collar */
+  7,  /* Bow/Ranged */
+  5,  /* Ring 1 */
+  6   /* Ring 2 / Lightsource */
+};
+
+static const uint8_t *get_item_icon(struct rvn_hud_art *art, const struct rvn_vfs *vfs,
+                                    struct rvn_actor3d_cache *actor3d, const char *path)
+{
+  if (!path || !*path || strlen(path) >= sizeof art->item_icons[0].path) return NULL;
+  for (unsigned i = 0; i < 64u; ++i)
+    if (art->item_icons[i].tried && !strcasecmp(art->item_icons[i].path, path))
+      return art->item_icons[i].valid ? art->item_icons[i].rgba : NULL;
+  struct hud_item_icon *icon = &art->item_icons[art->item_icon_cursor++ % 64u];
+  memset(icon, 0, sizeof *icon);
+  memcpy(icon->path, path, strlen(path) + 1u);
+  icon->tried = 1;
+  char norm[256], pref[272] = {0};
+  size_t n = 0;
+  while (path[n] && path[n] != '#' && n + 1u < sizeof norm) {
+    norm[n] = path[n] == '\\' ? '/' : path[n];
+    ++n;
+  }
+  norm[n] = 0;
+  if (path[n] && path[n] != '#') return NULL;
+  if (strncasecmp(norm, "imagery/", 8u))
+    snprintf(pref, sizeof pref, "Imagery/%s", norm);
+  if (n >= 4u && !strcasecmp(norm + n - 4u, ".i2d") && vfs) {
+    struct rvn_hud_sprite image = {0};
+    if (decode_cgsr_bm(vfs, norm, 0, &image) == 0 ||
+        (pref[0] && decode_cgsr_bm(vfs, pref, 0, &image) == 0)) {
+      for (uint32_t y = 0; y < 24u; ++y) for (uint32_t x = 0; x < 24u; ++x)
+        memcpy(&icon->rgba[(y * 24u + x) * 4u],
+               &image.rgba[((size_t)(y * (uint64_t)image.h / 24u) * image.w +
+                            x * (uint64_t)image.w / 24u) * 4u], 4u);
+      icon->valid = 1;
+    }
+    free_sprite(&image);
+  } else if (n >= 4u && !strcasecmp(norm + n - 4u, ".i3d") && actor3d) {
+    icon->valid = rvn_actor3d_render_rgba(actor3d, norm, NULL, 0.0f, 0.785f,
+                                          1.0f, icon->rgba, 24, 24, 12, 18) == 1;
+  }
+  return icon->valid ? icon->rgba : NULL;
+}
+
+static void hud_icon(struct rvn_frame *fb, const uint8_t *rgba, int x, int y, int size)
+{
+  if (!rgba) return;
+  struct hud_canvas c = hud_full_canvas(fb);
+  blit_canvas_subrect_ex(&c, rgba, 24, 24, 0, 0, 24, 24,
+                         (struct rvn_screen_rect){x,y,size,size}, 0, 255);
+}
+
+static int hud_explored(const struct rvn_hud_sidepane *sp, int64_t wx, int64_t wy)
+{
+  if (sp->map_fog_explored) return sp->map_fog_explored(sp->map_fog_ctx, wx, wy) != 0;
+  if (!sp->map_fog_bits) return 1;
+  int64_t dx = wx - sp->map_fog_origin_x, dy = wy - sp->map_fog_origin_y;
+  if (dx < 0 || dy < 0 || dx >= 128 * 64 || dy >= 128 * 64) return 0;
+  size_t bit = (size_t)(dy / 64) * 128u + (size_t)(dx / 64);
+  return (sp->map_fog_bits[bit / 8u] & (1u << (bit % 8u))) != 0;
+}
+
+static void hud_rect(struct rvn_frame *fb, int x, int y, int w, int h,
+                     uint8_t r, uint8_t g, uint8_t b)
+{
+  rvn_ui_draw_rect(fb, scale_x(fb, x), scale_y(fb, y),
+                   scale_x(fb, x + w) - scale_x(fb, x),
+                   scale_y(fb, y + h) - scale_y(fb, y), r, g, b, 255);
+}
+
+static inline void hud_plot_2x2(struct rvn_frame *fb, int x, int y,
+                                uint32_t rgba_packed)
+{
+  if (fb->w != 640u || fb->h != 480u ||
+      (unsigned)x >= 639u || (unsigned)y >= 479u) {
+    uint8_t rgba[4];
+    memcpy(rgba, &rgba_packed, sizeof rgba);
+    hud_rect(fb, x, y, 2, 2, rgba[0], rgba[1], rgba[2]);
+    return;
+  }
+  if (!fb->px)
+    return;
+  const uint32_t pair[2] = {rgba_packed, rgba_packed};
+  const size_t stride = (size_t)fb->w * 4u;
+  uint8_t *dst = fb->px + (size_t)y * stride + (size_t)x * 4u;
+  memcpy(dst, pair, sizeof pair);
+  memcpy(dst + stride, pair, sizeof pair);
+}
+
+static void hud_border(struct rvn_frame *fb, int x, int y, int w, int h)
+{
+  hud_rect(fb,x,y,w,1,210,165,65); hud_rect(fb,x,y+h-1,w,1,210,165,65);
+  hud_rect(fb,x,y,1,h,210,165,65); hud_rect(fb,x+w-1,y,1,h,210,165,65);
+}
+static void hud_label(struct rvn_frame *fb, int x, int y, const char *text)
+{ hud_draw_prop_text(fb, x, y, 246, 214, 140, 1, text); }
+
+static const char *const hud_talisman_labels[] = {
+  "Sun", "Lif", "Ocn", "Law", "Sol", "Str", "Dth", "Chs", "Sky", "Eth", "Wrd", "Mon"
+};
+enum {
+  HUD_TALISMAN_COUNT = sizeof hud_talisman_labels / sizeof hud_talisman_labels[0],
+  HUD_TALISMAN_X = 462, HUD_TALISMAN_Y = 229,
+  HUD_TALISMAN_W = 38, HUD_TALISMAN_H = 18,
+  HUD_TALISMAN_X_STEP = 42, HUD_TALISMAN_Y_STEP = 19,
+  HUD_TALISMAN_ACTION_Y = 288
+};
+
+static void hud_draw_pane(struct rvn_frame *fb, const struct rvn_hud_art *art,
+                          const struct rvn_hud_sidepane *sp, unsigned tab,
+                          const char *area)
+{
+  const struct rvn_hud_sprite *bg = tab == 1 ? &art->statspane : tab == 2 ? &art->spellpane :
+                                    tab == 3 ? &art->automap_bg : &art->scroll_bg;
+  if (bg->rgba) {
+    if (tab == 4) hud_rect(fb, 452, 0, 188, 306, 28, 25, 24);
+    blit_sprite(fb, bg, 452, 0);
+  }
+  else { hud_rect(fb,452,0,188,306,tab == 4 ? 115 : 28,tab == 4 ? 95 : 25,tab == 4 ? 62 : 24); hud_border(fb,452,0,188,306); }
+  char buf[128];
+  if (tab == 1) {
+    hud_label(fb,515,108,"[1]"); hud_label(fb,541,108,"[2]");
+    if (!sp || !sp->sheet) return;
+    const struct rvn_char_sheet *sh = sp->sheet;
+    snprintf(buf,sizeof buf,"Level %d  XP %d/%d",sh->level,sh->xp,sh->next_level_xp); hud_label(fb,460,35,buf);
+    snprintf(buf,sizeof buf,sp->stat_page ? "Skill Pts: %d" : "Pts: %d",sp->stat_page ? sh->skill_points : sh->stat_points); hud_label(fb,460,51,buf);
+    static const char *stats[] = {"STR","CON","AGL","RFLX","LUCK","MIND"};
+    static const char *skills[] = {"ATK","DEF","INV","HND","KNF","SWD","BLD","AXE","BOW","STL","LCK"};
+    int count = sp->stat_page ? 11 : 6;
+    for (int i=0;i<count;++i) {
+      snprintf(buf,sizeof buf,"%s %d %s",sp->stat_page ? skills[i] : stats[i],sp->stat_page ? sh->skills[i] : sh->stats[i],(sp->stat_page ? sh->skill_points : sh->stat_points)>0 ? "[+]" : "");
+      hud_label(fb,476,120+i*12,buf);
+    }
+  } else if (tab == 2) {
+    hud_label(fb,460,29,"Spells");
+    hud_border(fb,548,26,36,18); hud_label(fb,556,29,"[<]");
+    hud_border(fb,590,26,36,18); hud_label(fb,598,29,"[>]");
+    if (sp && sp->spells && sp->spells->variants) for (uint32_t i=0;i<6u;++i) {
+      uint64_t idx=(uint64_t)sp->spell_scroll+i; if (idx>=sp->spells->variant_count) break;
+      const struct rvn_spell_variant *v=&sp->spells->variants[idx];
+      snprintf(buf,sizeof buf,"%.11s %d",v->name,v->mana_cost); hud_label(fb,460,48+(int)i*24,buf);
+      for (int j=0;j<4;++j) { snprintf(buf,sizeof buf,"%d",j+1); hud_label(fb,576+j*15,48+(int)i*24,buf); }
+    }
+    if (sp) { snprintf(buf,sizeof buf,"Runes: %.8s",sp->talisman_buf); hud_label(fb,462,200,buf); snprintf(buf,sizeof buf,"%.24s",sp->resolved_spell_name); hud_label(fb,462,214,buf); }
+    for (int i = 0; i < HUD_TALISMAN_COUNT; ++i) {
+      int x = HUD_TALISMAN_X + (i % 4) * HUD_TALISMAN_X_STEP;
+      int y = HUD_TALISMAN_Y + (i / 4) * HUD_TALISMAN_Y_STEP;
+      int owned = sp && (sp->owned_runes_mask & (1u << i));
+      uint8_t r=owned?255:120,g=owned?224:118,b=owned?120:112;
+      hud_rect(fb,x,y,HUD_TALISMAN_W,1,r,g,b);
+      hud_rect(fb,x,y+HUD_TALISMAN_H-1,HUD_TALISMAN_W,1,r,g,b);
+      hud_rect(fb,x,y,1,HUD_TALISMAN_H,r,g,b);
+      hud_rect(fb,x+HUD_TALISMAN_W-1,y,1,HUD_TALISMAN_H,r,g,b);
+      hud_draw_prop_text(fb,x+9,y+3,r,g,b,1,hud_talisman_labels[i]);
+    }
+    hud_border(fb,462,HUD_TALISMAN_ACTION_Y,80,18); hud_label(fb,480,HUD_TALISMAN_ACTION_Y+3,"[Cast]");
+    hud_border(fb,548,HUD_TALISMAN_ACTION_Y,80,18); hud_label(fb,568,HUD_TALISMAN_ACTION_Y+3,"[Clear]");
+  } else if (tab == 3) {
+    hud_rect(fb,466,28,160,224,38,36,33);
+    if (sp && sp->walkmap) {
+      const uint8_t terrain_rgba[2][4] = {{25, 23, 21, 255}, {142, 125, 94, 255}};
+      uint32_t terrain_packed[2];
+      memcpy(terrain_packed, terrain_rgba, sizeof terrain_packed);
+      int step = sp->map_zoom == 1 ? 14 : sp->map_zoom == 2 ? 40 : 24;
+      for (int y=0;y<112;++y) for (int x=0;x<80;++x) {
+        int64_t wx=(int64_t)sp->player_x+(x-40)*step, wy=(int64_t)sp->player_y+(y-56)*step;
+        if (wx<INT32_MIN || wx>INT32_MAX || wy<INT32_MIN || wy>INT32_MAX) continue;
+        if (!hud_explored(sp,wx,wy)) {
+          hud_plot_2x2(fb, 466 + x * 2, 28 + y * 2, terrain_packed[0]);
+          continue;
+        }
+        int16_t z=rvn_walkmap_sample(sp->walkmap,(int32_t)wx,(int32_t)wy);
+        if (z!=RVN_WALK_VOID && z!=RVN_WALK_BLOCKED)
+          hud_plot_2x2(fb, 466 + x * 2, 28 + y * 2, terrain_packed[1]);
+      }
+      for (uint32_t i=0;i<sp->enemy_count && i<32u;++i) {
+        if (!hud_explored(sp,sp->enemy_x[i],sp->enemy_y[i])) continue;
+        int64_t x=((int64_t)sp->enemy_x[i]-sp->player_x)/step+40,y=((int64_t)sp->enemy_y[i]-sp->player_y)/step+56;
+        if (x>=0 && x<80 && y>=0 && y<112) hud_rect(fb,466+(int)x*2,28+(int)y*2,2,2,240,40,40);
+      }
+      if (sp->catalog && sp->catalog->exits) for (uint32_t i=0;i<sp->catalog->exit_count;++i) {
+        const struct rvn_catalog_exit *e=&sp->catalog->exits[i]; if (e->level!=sp->level_id) continue;
+        int64_t x=((int64_t)e->x-sp->player_x)/step+40,y=((int64_t)e->y-sp->player_y)/step+56;
+        if (x>=0 && x<80 && y>=0 && y<112) hud_rect(fb,466+(int)x*2,28+(int)y*2,2,2,40,230,240);
+      }
+      hud_rect(fb,545,139,3,3,255,215,40);
+    }
+    if (area) { snprintf(buf,sizeof buf,"%.25s",area); hud_label(fb,466,260,buf); }
+    hud_border(fb,590,256,18,16); hud_label(fb,592,258,"[+]");
+    hud_border(fb,610,256,18,16); hud_label(fb,612,258,"[-]");
+  } else if (tab == 4) {
+    if (sp && sp->scroll_title) { snprintf(buf,sizeof buf,"%.25s",sp->scroll_title); hud_label(fb,466,20,buf); }
+    if (sp && sp->scroll_body) {
+      const int32_t sx0 = scale_x(fb, 466), sy0 = scale_y(fb, 40);
+      const int32_t sx1 = scale_x(fb, 626), sy1 = scale_y(fb, 264);
+      hud_draw_prop_text_rect(fb, (struct rvn_screen_rect){sx0, sy0, sx1 - sx0, sy1 - sy0},
+                              246, 214, 140, sp->scroll_body);
+    }
+    hud_border(fb,466,276,36,18); hud_label(fb,474,279,"[<]");
+    hud_border(fb,590,276,36,18); hud_label(fb,598,279,"[>]");
+  }
+}
+
+static void hud_hover(struct rvn_hud_art *art, struct rvn_frame *fb,
+                      const struct rvn_hud_sidepane *sp, struct rvn_actor3d_cache *actor3d)
+{
+  if (!sp || sp->hover_x < 0 || sp->hover_y < 0 || !fb->w || !fb->h ||
+      (uint32_t)sp->hover_x >= fb->w || (uint32_t)sp->hover_y >= fb->h) return;
+  int x=(int)((int64_t)sp->hover_x*640/fb->w), y=(int)((int64_t)sp->hover_y*480/fb->h);
+  const struct rvn_item_def *def=NULL;
+  const char *name=NULL;
+  char detail[128] = {0};
+  if (sp->drag_active) {
+    if (sp->items) def=rvn_item_catalog_find_type(sp->items,sp->drag_type_id);
+    if (def) hud_icon(fb,get_item_icon(art,sp->imagery_vfs,actor3d,def->imagery),x,y,24);
+    name=sp->drag_label && *sp->drag_label ? sp->drag_label : def ? def->name : "Item";
+    x += 26;
+  } else {
+    struct rvn_hud_hit hit;
+    const struct rvn_spell_variant *v = NULL;
+    if (!rvn_hud_art_hud_hit(fb->w,fb->h,sp,sp->hover_x,sp->hover_y,&hit)) return;
+    if (sp->inv && sp->items && hit.kind == RVN_HUD_HIT_BAG_ITEM && hit.index >= 0 &&
+        (size_t)hit.index < sp->inv->bag_count && hit.index < RVN_INV_CAP)
+      def=rvn_item_catalog_find_type(sp->items,sp->inv->bag[hit.index].type_id);
+    else if (sp->inv && sp->items && hit.kind == RVN_HUD_HIT_EQUIP_SLOT && hit.index >= 0 &&
+             hit.index < RVN_EQ_SLOTS && sp->inv->equipped_valid[hit.index])
+      def=rvn_item_catalog_find_type(sp->items,sp->inv->equipped[hit.index].type_id);
+    else if (hit.kind == RVN_HUD_HIT_ORB && hit.index >= 0 && hit.index < 4 && sp->spells && sp->spells->variants) {
+      int idx=sp->orb_spell_idx[hit.index];
+      if (idx >= 0 && (uint32_t)idx < sp->spells->variant_count)
+        v = &sp->spells->variants[idx];
+    } else if (hit.kind == RVN_HUD_HIT_SPELL_ROW && sp->spells && sp->spells->variants &&
+               hit.index >= 0 && (uint32_t)hit.index < sp->spells->variant_count) {
+      v = &sp->spells->variants[hit.index];
+    }
+    if (v) {
+      const struct rvn_spell_def *sd =
+          (v->spell_idx >= 0 && (uint32_t)v->spell_idx < sp->spells->spell_count)
+          ? &sp->spells->spells[v->spell_idx] : NULL;
+      name = v->name;
+      if (sd && sd->statline[0])
+        snprintf(detail, sizeof detail, "MANA %d | %.48s", v->mana_cost, sd->statline);
+      else if (sd && sd->description[0])
+        snprintf(detail, sizeof detail, "MANA %d | %.64s", v->mana_cost, sd->description);
+      else
+        snprintf(detail, sizeof detail, "MANA %d", v->mana_cost);
+    }
+    if (def) {
+      const struct {
+        const char *label;
+        int32_t value;
+      } stats[] = {
+        {"DMG", def->damage},
+        {"PROT", def->protection},
+        {"HEAL", def->heal_hp},
+        {"STR", def->min_strength > 0 ? def->min_strength : 0},
+        {"CON", def->min_constitution > 0 ? def->min_constitution : 0},
+      };
+      size_t used = 0;
+      name = def->name;
+      for (size_t i = 0; i < sizeof stats / sizeof stats[0]; i++) {
+        if (!stats[i].value) continue;
+        snprintf(detail + used, sizeof detail - used, "%s %d ", stats[i].label, stats[i].value);
+        used += strlen(detail + used);
+      }
+      snprintf(detail + used, sizeof detail - used, "VAL %d", def->value);
+    }
+    x += 12; y += 14;
+  }
+  if (!name) return;
+  char title[48]; snprintf(title,sizeof title,"%.32s",name);
+  int width=hud_measure_prop_width(title), dw=hud_measure_prop_width(detail);
+  if (dw > width) width=dw;
+  width += 10; if (width > 640) width=640;
+  int height=detail[0] ? 30 : 17;
+  if (x > 640-width) x=640-width;
+  if (y > 480-height) y=480-height;
+  if (x < 0) x=0;
+  if (y < 0) y=0;
+  hud_rect(fb,x,y,width,height,24,20,14); hud_border(fb,x,y,width,height);
+  hud_draw_prop_text(fb,x+4,y+3,255,224,120,0,title);
+  if (detail[0]) hud_draw_prop_text(fb,x+4,y+16,230,207,157,0,detail);
+}
+
 int rvn_hud_art_draw_hud(struct rvn_hud_art *art, struct rvn_frame *fb,
                          const struct rvn_ui_font *font_opt,
                          const struct rvn_ui_hud_state *hud,
@@ -1134,35 +1607,62 @@ int rvn_hud_art_draw_hud(struct rvn_hud_art *art, struct rvn_frame *fb,
 
   (void)font_opt;
 
+  const struct rvn_hud_sidepane *sp = hud->sidepane;
+  const unsigned tab = sp && sp->active_tab < 5u ? sp->active_tab : 0u;
   /* Bottom bar and spell orb sockets rendered before right sidebar seams. */
   blit_sprite(fb, &art->bottombar, 0, 420);
-  for (int32_t i = 0; i < 4; ++i)
-    blit_sprite(fb, &art->orb_socket, 6 + i * 50, 427);
+for (int32_t i = 0; i < 4; ++i) {
+  int x = 6 + i * 50;
+  blit_sprite(fb, &art->orb_socket, x, 427);
+  if (sp && sp->orb_icon_idx[i] >= 0 && sp->orb_icon_idx[i] < 54) {
+    const struct rvn_hud_sprite *icon = &art->spell_icons[sp->orb_icon_idx[i]];
+    if (icon->rgba) {
+      int w = icon->w > 30u ? 30 : (int)icon->w, h = icon->h > 30u ? 30 : (int)icon->h;
+      struct hud_canvas c = hud_full_canvas(fb);
+      blit_canvas_subrect_ex(&c, icon->rgba, icon->w, icon->h, 0, 0, icon->w, icon->h,
+                             (struct rvn_screen_rect){x+6+(30-w)/2,433+(30-h)/2,w,h},0,255);
+    }
+  }
+  if (sp && sp->selected_orb == (uint8_t)i) hud_border(fb,x,427,42,42);
+  char label[16]; snprintf(label,sizeof label,"F%d",(int)i+1); hud_label(fb,x+13,467,label);
+}
 
   /* Retail stone sockets and their keyed equipment silhouettes. */
+  if (tab == 0) {
   blit_sprite(fb, &art->equippane, 452, 0);
-  static const int16_t equip_xy[11][2] = {
-    {583, 6}, {596, 55}, {596, 199}, {456, 103}, {596, 103},
-    {526, 29}, {456, 199}, {456, 55}, {469, 6}, {456, 151}, {596, 151}
-  };
-  for (unsigned i = 0; i < 11u; ++i)
-    blit_sprite(fb, &art->equip_slots[i], equip_xy[i][0], equip_xy[i][1]);
+  for (unsigned i = 0; i < 11u; ++i) {
+    const uint8_t eq_slot = hud_equip_eqslot[i];
+    blit_sprite(fb, &art->equip_slots[i], hud_equip_xy[i][0], hud_equip_xy[i][1]);
+    if (sp && sp->inv && sp->inv->equipped_valid[eq_slot]) {
+      hud_border(fb,hud_equip_xy[i][0],hud_equip_xy[i][1],40,40);
+      const struct rvn_item_def *def = sp->items ?
+          rvn_item_catalog_find_type(sp->items, sp->inv->equipped[eq_slot].type_id) : NULL;
+      if (def) hud_icon(fb,get_item_icon(art,sp->imagery_vfs,actor3d_opt,def->imagery),hud_equip_xy[i][0]+8,hud_equip_xy[i][1]+8,24);
+    }
+  }
 
   /* Live steady 3D Locke paperdoll facing forward on golden pedestal (matching 1999 UI). */
   if (actor3d_opt && art->paperdoll_rgba) {
-    const uint32_t bucket = paperdoll_spin_tick >> 1;
+    const uint32_t bucket = paperdoll_spin_tick >> 2;
     const uint8_t armed = hud->armed != 0;
+    uint32_t gear_hash=2166136261u;
+    const char *weapon=sp ? sp->equip_weapon_path : NULL;
+    if (weapon) for (const unsigned char *p=(const unsigned char *)weapon; *p; ++p) gear_hash=(gear_hash ^ *p)*16777619u;
+    if (sp) { gear_hash=(gear_hash ^ sp->has_armor_tint)*16777619u; gear_hash=(gear_hash ^ sp->armor_tint_r)*16777619u; gear_hash=(gear_hash ^ sp->armor_tint_g)*16777619u; gear_hash=(gear_hash ^ sp->armor_tint_b)*16777619u; }
     if (!art->paperdoll_cached_valid || art->paperdoll_cached_armed != armed ||
-        art->paperdoll_cached_bucket != bucket) {
+        art->paperdoll_cached_bucket != bucket || art->paperdoll_gear_hash != gear_hash) {
       const float anim_f = (float)paperdoll_spin_tick * 0.35f;
-      art->paperdoll_cached_valid = rvn_actor3d_render_rgba_ex(actor3d_opt, "Imagery/Chars/locke.i3d",
+      art->paperdoll_cached_valid = rvn_actor3d_render_rgba_gear(actor3d_opt, "Imagery/Chars/locke.i3d",
                                 "stand",
                                 anim_f, HUD_ART_PI, 1.72f, hud->armed != 0, 0,
+                                weapon, sp ? sp->has_armor_tint : 0,
+                                sp ? sp->armor_tint_r : 0, sp ? sp->armor_tint_g : 0, sp ? sp->armor_tint_b : 0,
                                 art->paperdoll_rgba,
                                 (int32_t)HUD_PAPERDOLL_W, (int32_t)HUD_PAPERDOLL_H,
                                 64, 206) == 1;
       art->paperdoll_cached_armed = armed;
       art->paperdoll_cached_bucket = bucket;
+      art->paperdoll_gear_hash = gear_hash;
     }
     if (art->paperdoll_cached_valid) {
       blit_rgba_clipped(fb, art->paperdoll_rgba, HUD_PAPERDOLL_W,
@@ -1170,24 +1670,41 @@ int rvn_hud_art_draw_hud(struct rvn_hud_art *art, struct rvn_frame *fb,
     }
   }
 
+  } else {
+    hud_draw_pane(fb, art, sp, tab, area_name_opt);
+  }
+
   blit_sprite(fb, &art->sidepane, 452, 306);
   blit_sprite(fb, &art->inv_pouch, 462, 315);
+  char gold_buf[32];
+  snprintf(gold_buf, sizeof gold_buf, "%u Gp", (unsigned)hud->gold);
   if (art->has_gold_font && fb->w == 640u) {
-    rvn_ui_draw_text(fb, &art->gold_font, 529, scale_y(fb, 321), 0, 0, 0, "0 Gp");
+    rvn_ui_draw_text(fb, &art->gold_font, 529, scale_y(fb, 321), 0, 0, 0, gold_buf);
     rvn_ui_draw_text(fb, &art->gold_font, 528, scale_y(fb, 320),
-                     248, 206, 98, "0 Gp");
+                     248, 206, 98, gold_buf);
   } else {
-    hud_draw_prop_text(fb, 528, 320, 246, 204, 92, 1, "0 Gp");
+    hud_draw_prop_text(fb, 528, 320, 246, 204, 92, 1, gold_buf);
   }
   blit_sprite(fb, &art->inv_arrow_left, 590, 314);
   blit_sprite(fb, &art->inv_arrow_right, 612, 314);
 
+if (sp && sp->inv && sp->items) for (uint32_t i=0;i<6u;++i) {
+  uint64_t idx=(uint64_t)sp->bag_scroll+i;
+  if (idx>=sp->inv->bag_count || idx>=RVN_INV_CAP) break;
+  const struct rvn_item_stack *stack=&sp->inv->bag[idx];
+  const struct rvn_item_def *def=rvn_item_catalog_find_type(sp->items,stack->type_id);
+  char line[64]; snprintf(line,sizeof line,"%.20s x%u",def ? def->name : "Unknown",(unsigned)stack->count);
+  if (def && def->imagery[0]) hud_icon(fb,get_item_icon(art,sp->imagery_vfs,actor3d_opt,def->imagery),461,344+(int)i*19,16);
+  hud_label(fb,479,344+(int)i*19,line);
+}
+
   /* Active atlas slices share the exact registration of the bronze tabs. */
   blit_sprite(fb, &art->sidebartabs, 400, 176);
   const struct rvn_hud_sprite *tabs = &art->sidebartabs_active;
+  const uint32_t tab_y = 152u - tab * 38u;
   blit_rgba_subrect(fb, tabs->rgba, tabs->w, tabs->h,
-                    0, 152, 52, 40, 400, 328, 52);
-  if (hud->armed)
+                    0, tab_y, 52, 38, 400, 176 + (int32_t)tab_y, 52);
+  if (hud->armed && tab != 2u)
     blit_rgba_subrect(fb, tabs->rgba, tabs->w, tabs->h,
                       0, 76, 52, 38, 400, 252, 52);
 
@@ -1353,6 +1870,7 @@ int rvn_hud_art_draw_hud(struct rvn_hud_art *art, struct rvn_frame *fb,
                      scale_y(fb, 18) - scale_y(fb, 0), 46, 31, 76, 220);
     hud_draw_prop_text(fb, 194, 57, 255, 227, 152, 1, toast_opt);
   }
+  hud_hover(art,fb,sp,actor3d_opt);
   return 0;
 }
 
@@ -1368,36 +1886,155 @@ static int dlg_ascii_ieq(const char *a, const char *b)
   return *a == *b;
 }
 
-static void dlg_draw_text(const struct rvn_hud_art *art, struct rvn_frame *fb,
-                          const struct rvn_ui_font *font_opt,
-                          int32_t x640, int32_t y480,
-                          uint8_t r, uint8_t g, uint8_t b, const char *txt)
+static const struct rvn_ui_font *dlg_font(const struct rvn_hud_art *art,
+                                          const struct rvn_ui_font *fallback)
 {
-  if (!txt || !*txt) return;
-  if (art->has_hud_font && fb->w == 640u) {
-    hud_draw_sys_text(art, fb, x640, y480, r, g, b, txt);
-  } else if (font_opt && fb->w == 640u) {
-    rvn_ui_draw_text(fb, font_opt, x640 + 1, scale_y(fb, y480 + 1), 0, 0, 0, txt);
-    rvn_ui_draw_text(fb, font_opt, x640, scale_y(fb, y480), r, g, b, txt);
-  } else {
-    hud_draw_prop_text(fb, x640, y480, r, g, b, 1, txt);
+  if (!art) return fallback;
+  return art->has_dlg_font ? &art->dlg_font :
+      (art->has_hud_font ? &art->hud_font : fallback);
+}
+
+static int32_t dlg_width(const struct rvn_ui_font *font, const char *text)
+{
+  uint32_t width = 0;
+  if (!font) return hud_measure_prop_width(text);
+  rvn_ui_measure_text(font, text, &width, NULL);
+  return (int32_t)width;
+}
+
+/* Draw a tinted glyph mask in virtual pixels, retaining its alpha. */
+static void dlg_ink(struct rvn_frame *fb, const struct rvn_ui_font *font,
+                    int32_t x, int32_t y, uint8_t r, uint8_t g, uint8_t b,
+                    uint8_t alpha, const char *text)
+{
+  const struct hud_canvas c = hud_full_canvas(fb);
+  int32_t pen = 0;
+  for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+    if (font) {
+      const struct rvn_ui_glyph *gl = NULL;
+      if (*p > RVN_UI_FIRST_CHAR && *p < RVN_UI_FIRST_CHAR + RVN_UI_CHAR_COUNT) {
+        gl = &font->glyphs[*p - RVN_UI_FIRST_CHAR];
+        if (!gl->rgba && *p >= 'a' && *p <= 'z')
+          gl = &font->glyphs[*p - 'a' + 'A' - RVN_UI_FIRST_CHAR];
+        if (!gl->rgba) gl = NULL;
+      }
+      if (pen > 0) pen += 1 + font->char_extra;
+      if (gl) {
+        for (uint32_t gy = 0; gy < gl->h; ++gy)
+          for (uint32_t gx = 0; gx < gl->w; ++gx) {
+            uint8_t a = (uint8_t)((gl->rgba[((size_t)gy * gl->w + gx) * 4u + 3u] * alpha + 127u) / 255u);
+            if (a) hud_canvas_rect(&c, x + pen + (int32_t)gx, y + gl->y_off + (int32_t)gy, 1, 1, r, g, b, a);
+          }
+        pen += gl->w;
+      } else pen += font->space_advance;
+    } else {
+      unsigned ch = *p >= 32u && *p <= 126u ? *p : '?';
+      const struct hud_prop_glyph *gl = &hud_prop_font[ch - 32u];
+      for (unsigned gy = 0; gy < 12u; ++gy)
+        for (unsigned gx = 0; gx < gl->width; ++gx)
+          if (gl->rows[gy] & (1u << (gl->width - 1u - gx)))
+            hud_canvas_rect(&c, x + pen + (int32_t)gx, y + (int32_t)gy, 1, 1, r, g, b, alpha);
+      pen += gl->width + 1;
+    }
   }
 }
 
-static int32_t dlg_measure_width(const struct rvn_hud_art *art,
-                                 const struct rvn_frame *fb,
-                                 const struct rvn_ui_font *font_opt,
-                                 const char *txt)
+static void dlg_text(struct rvn_frame *fb, const struct rvn_ui_font *font,
+                     int32_t x, int32_t y, uint8_t r, uint8_t g, uint8_t b,
+                     uint8_t alpha, int glow, const char *text)
 {
-  if (!txt || !*txt) return 0;
-  if (art->has_hud_font && fb->w == 640u)
-    return hud_measure_sys_width(art, fb, txt);
-  if (font_opt && fb->w == 640u) {
-    uint32_t w = 0;
-    rvn_ui_measure_text(font_opt, txt, &w, NULL);
-    return (int32_t)w;
+  dlg_ink(fb, font, x + 1, y + 1, 0, 0, 0, alpha, text);
+  dlg_ink(fb, font, x + 1, y, 0, 0, 0, alpha, text);
+  dlg_ink(fb, font, x, y + 1, 0, 0, 0, alpha, text);
+  if (glow) {
+    dlg_ink(fb, font, x - 1, y, 50, 140, 255, alpha, text);
+    dlg_ink(fb, font, x + 1, y, 50, 140, 255, alpha, text);
   }
-  return hud_measure_prop_width(txt);
+  dlg_ink(fb, font, x, y, r, g, b, alpha, text);
+}
+
+static uint32_t dlg_wrap(const struct rvn_ui_font *font, const char *text,
+                         char lines[][256], uint32_t max_lines)
+{
+  uint32_t count = 0;
+  const char *p = text ? text : "";
+  while (*p && count < max_lines) {
+    size_t n = 0, last_space = 0;
+    while (*p == ' ' || *p == '\t') ++p;
+    while (*p && *p != '\n' && n < 255u) {
+      lines[count][n] = *p;
+      lines[count][n + 1u] = '\0';
+      if (dlg_width(font, lines[count]) > 350 && n > 0) {
+        if (last_space) { p -= n - last_space; n = last_space; }
+        break;
+      }
+      if (*p == ' ' || *p == '\t') last_space = n;
+      ++n; ++p;
+    }
+    while (n && (lines[count][n - 1u] == ' ' || lines[count][n - 1u] == '\t')) --n;
+    lines[count][n] = '\0';
+    if (*p == '\n') ++p;
+    ++count;
+  }
+  return count;
+}
+
+struct dlg_choice_layout {
+  char lines[8][2][256];
+  uint32_t count[8];
+  int32_t y[8], end[8], top;
+};
+
+static int32_t dlg_line_step(const struct rvn_ui_font *font)
+{
+  int32_t h = font ? (int32_t)font->line_height + 1 : 12;
+  return h < 12 ? 12 : h;
+}
+
+static void dlg_layout_choices(const struct rvn_ui_font *font,
+                               const struct rvn_hud_dialogue *dlg,
+                               struct dlg_choice_layout *layout)
+{
+  uint32_t n = dlg->choice_count > 8u ? 8u : dlg->choice_count;
+  int32_t step = dlg_line_step(font);
+  int32_t height = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    char quoted[512];
+    snprintf(quoted, sizeof quoted, "\"%s\"", dlg->choices[i] ? dlg->choices[i] : "");
+    layout->count[i] = dlg_wrap(font, quoted, layout->lines[i], 2);
+    if (!layout->count[i]) layout->count[i] = 1;
+    height += (int32_t)layout->count[i] * step + 1;
+  }
+  layout->top = 408 - height;
+  if (layout->top < 175) layout->top = 175;
+  if (layout->top > 366) layout->top = 366;
+  int32_t y = layout->top;
+  for (uint32_t i = 0; i < n; ++i) {
+    layout->y[i] = y;
+    y += (int32_t)layout->count[i] * step + 1;
+    layout->end[i] = y;
+  }
+}
+
+static void dlg_portrait(struct rvn_hud_art *art, struct rvn_frame *fb,
+                         int32_t y, int npc, uint8_t alpha)
+{
+  const struct hud_canvas c = hud_full_canvas(fb);
+  const uint8_t *face = npc && art->speaker_portrait_valid ? art->speaker_portrait_rgba : art->portrait_face.rgba;
+  uint32_t w = npc && art->speaker_portrait_valid ? 30u : art->portrait_face.w;
+  uint32_t h = npc && art->speaker_portrait_valid ? 30u : art->portrait_face.h;
+  if (face && w && h)
+    blit_canvas_subrect_ex(&c, face, w, h, 0, 0, w, h, (struct rvn_screen_rect){33, y + 7, 30, 30}, 0, alpha);
+  else {
+    for (int32_t dy = -10; dy <= 10; ++dy)
+      for (int32_t dx = -10; dx <= 10; ++dx)
+        if (dx * dx + dy * dy <= 100)
+          hud_canvas_rect(&c, 48 + dx, y + 22 + dy, 1, 1, 80, 74, 65, alpha);
+  }
+  if (art->portrait_ring.rgba)
+    blit_canvas_subrect_ex(&c, art->portrait_ring.rgba, art->portrait_ring.w, art->portrait_ring.h,
+                           0, 0, art->portrait_ring.w, art->portrait_ring.h,
+                           (struct rvn_screen_rect){26, y, (int32_t)art->portrait_ring.w, (int32_t)art->portrait_ring.h}, 0, alpha);
 }
 
 int rvn_hud_art_draw_dialogue(struct rvn_hud_art *art, struct rvn_frame *fb,
@@ -1408,119 +2045,231 @@ int rvn_hud_art_draw_dialogue(struct rvn_hud_art *art, struct rvn_frame *fb,
   if (!art || !fb || !fb->px || !dlg) return 0;
   const int has_text = dlg->text && dlg->text[0];
   const uint32_t choices_n = dlg->choice_count > 8u ? 8u : dlg->choice_count;
-  if (!has_text && choices_n == 0u) return 0;
-
-  const int use_hero_face = !dlg->speaker_model_path || !dlg->speaker_model_path[0] ||
-      dlg_ascii_ieq(dlg->speaker_name, "Locke") ||
-      dlg_ascii_ieq(dlg->speaker_name, "Player");
-  if (!use_hero_face && actor3d_opt) {
-    render_bust_portrait(actor3d_opt, dlg->speaker_model_path,
-                         art->speaker_portrait_path, art->speaker_portrait_rgba,
-                         &art->speaker_portrait_valid);
-  }
-
-  char lines[6][96];
-  uint32_t line_count = 0;
+  const int is_player = dlg->is_player_line || dlg_ascii_ieq(dlg->speaker_name, "Locke") || dlg_ascii_ieq(dlg->speaker_name, "Player");
+  const uint8_t alpha = dlg->fade_alpha ? dlg->fade_alpha : 255u;
+  const struct rvn_ui_font *font = dlg_font(art, font_opt);
+  int32_t step = dlg_line_step(font);
   if (has_text) {
-    const char *p = dlg->text;
-    while (*p && line_count < 6u) {
-      while (*p == ' ' || *p == '\t') ++p;
-      if (!*p) break;
-      char *dst = lines[line_count];
-      size_t len = 0;
-      while (*p && *p != '\n' && len + 1u < sizeof lines[0]) {
-        const char *wp = p;
-        while (*wp && *wp != ' ' && *wp != '\t' && *wp != '\n') ++wp;
-        size_t wlen = (size_t)(wp - p);
-        if (wlen == 0u) {
-          ++p;
-          continue;
-        }
-        char cand[96];
-        size_t clen = len;
-        memcpy(cand, dst, clen);
-        if (clen > 0 && clen + 1u < sizeof cand) cand[clen++] = ' ';
-        size_t copy_w = wlen;
-        if (clen + copy_w >= sizeof cand) copy_w = sizeof cand - 1u - clen;
-        memcpy(cand + clen, p, copy_w);
-        clen += copy_w;
-        cand[clen] = '\0';
-        if (len > 0 && dlg_measure_width(art, fb, font_opt, cand) > 386)
-          break;
-        memcpy(dst, cand, clen + 1u);
-        len = clen;
-        p = wp;
-        while (*p == ' ' || *p == '\t') ++p;
-      }
-      if (*p == '\n') ++p;
-      if (len == 0u) {
-        size_t take = 0;
-        while (p[take] && p[take] != '\n' && take + 1u < sizeof lines[0]) ++take;
-        memcpy(dst, p, take);
-        dst[take] = '\0';
-        p += take;
-      }
-      ++line_count;
+    char lines[6][256];
+    uint32_t count = dlg_wrap(font, dlg->text, lines, 6);
+    int has_name = dlg->speaker_name && *dlg->speaker_name;
+    int32_t height = (int32_t)(count + (uint32_t)has_name) * step;
+    int32_t y = 101;
+    if (is_player && !choices_n) {
+      y = 408 - (height < 42 ? 42 : height);
+      if (y < 220) y = 220;
+      if (y > 366) y = 366;
     }
+    int npc = !is_player && actor3d_opt && dlg->speaker_model_path && *dlg->speaker_model_path;
+    if (npc) {
+      render_bust_portrait(actor3d_opt, dlg->speaker_model_path, art->speaker_portrait_path,
+                           art->speaker_portrait_rgba, &art->speaker_portrait_valid);
+      npc = art->speaker_portrait_valid && strcmp(art->speaker_portrait_path, dlg->speaker_model_path) == 0;
+    }
+    dlg_portrait(art, fb, y, npc, alpha);
+    static const uint8_t colors[4][3] = {{255,236,72},{72,238,255},{120,245,120},{255,136,112}};
+    uint32_t hash = 0;
+    if (dlg->speaker_name) for (const unsigned char *p = (const unsigned char *)dlg->speaker_name; *p; ++p) {
+      unsigned char ch = *p >= 'A' && *p <= 'Z' ? (unsigned char)(*p + ('a' - 'A')) : *p;
+      hash = hash * 33u + ch;
+    }
+    const uint8_t *color = colors[dlg_ascii_ieq(dlg->speaker_name, "Sardok") ? 0u : hash % 4u];
+    uint8_t r = is_player ? 60 : color[0], g = is_player ? 175 : color[1], b = is_player ? 255 : color[2];
+    int32_t ty = y;
+    if (has_name) { dlg_text(fb, font, 76, ty, r, g, b, alpha, 0, dlg->speaker_name); ty += step; }
+    for (uint32_t i = 0; i < count; ++i, ty += step)
+      dlg_text(fb, font, 76, ty, r, g, b, alpha, 0, lines[i]);
   }
-
-  const int has_speaker = dlg->speaker_name && dlg->speaker_name[0];
-  int32_t content_h = 8 + (has_speaker ? 13 : 0) + (int32_t)line_count * 12 +
-      (choices_n > 0u ? 4 + (int32_t)choices_n * 13 : 0);
-  if (content_h < 42) content_h = 42;
-  if (content_h > 280) content_h = 280;
-
-  const int32_t bx = scale_x(fb, 48);
-  const int32_t by = scale_y(fb, 101);
-  const int32_t bw = scale_x(fb, 404) - scale_x(fb, 0);
-  const int32_t bh = scale_y(fb, content_h) - scale_y(fb, 0);
-  rvn_ui_draw_rect(fb, bx, by, bw, bh, 12, 10, 16, 196);
-  rvn_ui_draw_rect(fb, bx, by, bw, 1, 112, 88, 52, 220);
-  rvn_ui_draw_rect(fb, bx, by + bh - 1, bw, 1, 112, 88, 52, 220);
-  rvn_ui_draw_rect(fb, bx, by, 1, bh, 112, 88, 52, 220);
-  rvn_ui_draw_rect(fb, bx + bw - 1, by, 1, bh, 112, 88, 52, 220);
-
-  if (!use_hero_face && art->speaker_portrait_valid && dlg->speaker_model_path &&
-      strcmp(art->speaker_portrait_path, dlg->speaker_model_path) == 0) {
-    blit_rgba_clipped(fb, art->speaker_portrait_rgba, 30u, 30u, 13, 108, 30u);
-  } else if (art->portrait_face.rgba) {
-    blit_sprite(fb, &art->portrait_face, 13, 108);
-  } else {
-    rvn_ui_draw_rect(fb, scale_x(fb, 16), scale_y(fb, 111),
-                     scale_x(fb, 24) - scale_x(fb, 0),
-                     scale_y(fb, 24) - scale_y(fb, 0), 18, 16, 22, 255);
-  }
-  if (art->portrait_ring.rgba)
-    blit_sprite(fb, &art->portrait_ring, 6, 101);
-
-  int32_t ty = 105;
-  if (has_speaker) {
-    dlg_draw_text(art, fb, font_opt, 54, ty, 238, 206, 124, dlg->speaker_name);
-    ty += 13;
-  } else {
-    ty = 106;
-  }
-  for (uint32_t i = 0; i < line_count; ++i) {
-    dlg_draw_text(art, fb, font_opt, 54, ty, 246, 226, 152, lines[i]);
-    ty += 12;
-  }
-  if (choices_n > 0u) {
-    ty += 2;
+  if (choices_n) {
+    struct dlg_choice_layout layout = {0};
+    dlg_layout_choices(font, dlg, &layout);
+    dlg_portrait(art, fb, layout.top, 0, alpha);
     for (uint32_t i = 0; i < choices_n; ++i) {
-      const char *ct = dlg->choices[i] ? dlg->choices[i] : "";
-      char opt[128];
-      snprintf(opt, sizeof opt, "[%u] %s", (unsigned)(i + 1u), ct);
-      const int focused = dlg->choice_focus >= 0 && (uint32_t)dlg->choice_focus == i;
-      if (focused) {
-        rvn_ui_draw_rect(fb, scale_x(fb, 51), scale_y(fb, ty - 1),
-                         scale_x(fb, 396) - scale_x(fb, 0),
-                         scale_y(fb, 12) - scale_y(fb, 0), 52, 40, 22, 180);
-        dlg_draw_text(art, fb, font_opt, 54, ty, 255, 232, 118, opt);
-      } else {
-        dlg_draw_text(art, fb, font_opt, 54, ty, 220, 210, 186, opt);
-      }
-      ty += 13;
+      int focus = dlg->choice_focus == (int32_t)i;
+      for (uint32_t j = 0; j < layout.count[i]; ++j)
+        dlg_text(fb, font, 76, layout.y[i] + (int32_t)j * step,
+                 focus ? 255 : 60, focus ? 255 : 175, 255, alpha, focus, layout.lines[i][j]);
     }
   }
   return 0;
+}
+
+int32_t rvn_hud_art_dialogue_hit_choice(const struct rvn_hud_art *art,
+                                         uint32_t fb_w, uint32_t fb_h,
+                                         const struct rvn_ui_font *font_opt,
+                                         const struct rvn_hud_dialogue *dlg,
+                                         int32_t fb_x, int32_t fb_y)
+{
+  if (!art || !dlg || !fb_w || !fb_h || fb_x < 0 || fb_y < 0 ||
+      (uint32_t)fb_x >= fb_w || (uint32_t)fb_y >= fb_h) return -1;
+  int32_t x = (int32_t)((int64_t)fb_x * 640 / fb_w);
+  int32_t y = (int32_t)((int64_t)fb_y * 480 / fb_h);
+  if (x < 74 || x > 426) return -1;
+  struct dlg_choice_layout layout = {0};
+  dlg_layout_choices(dlg_font(art, font_opt), dlg, &layout);
+  uint32_t n = dlg->choice_count > 8u ? 8u : dlg->choice_count;
+  for (uint32_t i = 0; i < n; ++i)
+    if (y >= layout.y[i] && y < layout.end[i]) return (int32_t)i;
+  return -1;
+}
+
+static uint32_t shop_first(const struct rvn_hud_shop *shop)
+{
+  uint32_t max_scroll = shop->item_count > 10u ? shop->item_count - 10u : 0u;
+  return shop->scroll < max_scroll ? shop->scroll : max_scroll;
+}
+
+int rvn_hud_art_draw_shop(struct rvn_hud_art *art, struct rvn_frame *fb,
+                           const struct rvn_ui_font *font_opt,
+                           const struct rvn_hud_shop *shop)
+{
+  if (!fb || !fb->px || !shop) return 0;
+  const struct hud_canvas c = hud_full_canvas(fb);
+  const struct rvn_ui_font *font = dlg_font(art, font_opt);
+  if (art && art->buysell_bg.rgba) {
+    blit_canvas_subrect_ex(&c, art->buysell_bg.rgba, art->buysell_bg.w, art->buysell_bg.h,
+                           0, 0, art->buysell_bg.w, art->buysell_bg.h,
+                           (struct rvn_screen_rect){40,56,372,344}, 0, 255);
+    hud_canvas_rect(&c, 52,118,348,224,10,12,18,155);
+  } else {
+    hud_canvas_rect(&c,40,56,372,344,135,105,47,255);
+    hud_canvas_rect(&c,42,58,368,340,35,32,31,255);
+    hud_canvas_rect(&c,46,62,360,332,20,20,23,255);
+  }
+  char buf[256];
+  snprintf(buf, sizeof buf, "%s - %s", shop->shop_type ? shop->shop_type : "Shop", shop->salesperson ? shop->salesperson : "");
+  dlg_text(fb,font,52,68,255,186,0,255,0,buf);
+  snprintf(buf, sizeof buf, "Gold: %u", (unsigned)shop->gold);
+  dlg_text(fb,font,300,68,255,186,0,255,0,buf);
+  hud_canvas_rect(&c,52,92,96,18,90,68,30,200);
+  hud_canvas_rect(&c,324,92,76,18,90,68,30,200);
+  dlg_text(fb,font,56,95,255,186,0,255,0,shop->mode ? "[Sell]" : "[Buy]");
+  dlg_text(fb,font,328,95,255,186,0,255,0,"[Close]");
+  uint32_t first = shop_first(shop);
+  for (uint32_t row = 0; row < 10u && first + row < shop->item_count; ++row) {
+    uint32_t i = first + row;
+    int32_t y = 124 + (int32_t)row * 21;
+    int focused = shop->focus >= 0 && (uint32_t)shop->focus == i;
+    if (focused) hud_canvas_rect(&c,52,y,348,21,130,96,25,180);
+    const char *label = shop->item_labels && shop->item_labels[i] ? shop->item_labels[i] : "";
+    dlg_text(fb,font,56,y + 3,focused ? 255 : 235,focused ? 255 : 226,focused ? 255 : 200,255,0,label);
+  }
+  if (shop->mode == 1 && !shop->item_count)
+    dlg_text(fb,font,56,127,235,226,200,255,0,"Nothing sellable here");
+  dlg_text(fb,font,52,376,255,186,0,255,0,"TAB:Mode  ENTER:Act  ESC:Close");
+  return 0;
+}
+
+int32_t rvn_hud_art_shop_hit(uint32_t fb_w, uint32_t fb_h,
+                              const struct rvn_hud_shop *shop,
+                              int32_t fb_x, int32_t fb_y)
+{
+  if (!shop || !fb_w || !fb_h || fb_x < 0 || fb_y < 0 ||
+      (uint32_t)fb_x >= fb_w || (uint32_t)fb_y >= fb_h) return -1;
+  int32_t x = (int32_t)((int64_t)fb_x * 640 / fb_w);
+  int32_t y = (int32_t)((int64_t)fb_y * 480 / fb_h);
+  if (y >= 92 && y < 110) {
+    if (x >= 52 && x < 148) return -2;
+    if (x >= 324 && x < 400) return -3;
+  }
+  if (x >= 52 && x < 400 && y >= 124 && y < 334) {
+    uint32_t i = shop_first(shop) + (uint32_t)(y - 124) / 21u;
+    if (i < shop->item_count && i <= INT32_MAX) return (int32_t)i;
+  }
+  return -1;
+}
+
+static int hud_hit_rect(int x, int y, int rx, int ry, int w, int h)
+{
+  return x >= rx && x < rx + w && y >= ry && y < ry + h;
+}
+
+int rvn_hud_art_hud_hit(uint32_t fb_w, uint32_t fb_h,
+                        const struct rvn_hud_sidepane *sp_opt,
+                        int32_t fb_x, int32_t fb_y, struct rvn_hud_hit *out)
+{
+  if (out) *out = (struct rvn_hud_hit){RVN_HUD_HIT_NONE, -1, -1};
+  if (!out || !fb_w || !fb_h || fb_x < 0 || fb_y < 0 ||
+      (uint32_t)fb_x >= fb_w || (uint32_t)fb_y >= fb_h) return 0;
+  int x = (int)(((int64_t)(fb_x + 1) * 640 - 1) / fb_w);
+  int y = (int)(((int64_t)(fb_y + 1) * 480 - 1) / fb_h);
+  unsigned tab = sp_opt && sp_opt->active_tab < 5u ? sp_opt->active_tab : 0u;
+#define HIT(k, i, s) do { *out = (struct rvn_hud_hit){(k), (i), (s)}; return 1; } while (0)
+  for (int i=0;i<4;++i)
+    if (hud_hit_rect(x,y,6+i*50,427,42,42)) HIT(RVN_HUD_HIT_ORB,i,-1);
+  for (int i=0;i<5;++i)
+    if (hud_hit_rect(x,y,400,176+152-i*38,52,38)) HIT(RVN_HUD_HIT_TAB,i,-1);
+  if (hud_hit_rect(x,y,590,314,22,22)) HIT(RVN_HUD_HIT_BAG_PREV,-1,-1);
+  if (hud_hit_rect(x,y,612,314,22,22)) HIT(RVN_HUD_HIT_BAG_NEXT,-1,-1);
+  if (sp_opt && sp_opt->inv && hud_hit_rect(x,y,460,344,172,114)) {
+    uint64_t idx=(uint64_t)sp_opt->bag_scroll+(unsigned)((y-344)/19);
+    if (idx<sp_opt->inv->bag_count && idx<RVN_INV_CAP) HIT(RVN_HUD_HIT_BAG_ITEM,(int32_t)idx,-1);
+  }
+  if (tab == 0) {
+    for (int i = 0; i < 11; ++i) {
+      const uint8_t eq_slot = hud_equip_eqslot[i];
+      if (hud_hit_rect(x,y,hud_equip_xy[i][0],hud_equip_xy[i][1],40,40)) HIT(RVN_HUD_HIT_EQUIP_SLOT,eq_slot,-1);
+    }
+  } else if (tab == 1) {
+    if (hud_hit_rect(x,y,515,108,25,14)) HIT(RVN_HUD_HIT_STAT_PAGE,0,-1);
+    if (hud_hit_rect(x,y,541,108,29,14)) HIT(RVN_HUD_HIT_STAT_PAGE,1,-1);
+    int page=sp_opt && sp_opt->stat_page != 0;
+    int count=page ? 11 : 6;
+    for (int i=0;i<count;++i)
+      if (hud_hit_rect(x,y,476,120+i*12,62,12)) HIT(page ? RVN_HUD_HIT_SKILL_TRAIN : RVN_HUD_HIT_STAT_TRAIN,i,-1);
+  } else if (tab == 2) {
+    if (hud_hit_rect(x,y,548,26,36,18)) HIT(RVN_HUD_HIT_SPELL_PREV,-1,-1);
+    if (hud_hit_rect(x,y,590,26,36,18)) HIT(RVN_HUD_HIT_SPELL_NEXT,-1,-1);
+    if (sp_opt && sp_opt->spells && sp_opt->spells->variants) for (int i=0;i<6;++i) {
+      uint64_t idx=(uint64_t)sp_opt->spell_scroll+(unsigned)i;
+      if (idx>=sp_opt->spells->variant_count || idx>INT32_MAX) break;
+      for (int j=0;j<4;++j)
+        if (hud_hit_rect(x,y,576+j*15,48+i*24,15,22)) HIT(RVN_HUD_HIT_SPELL_BIND_ORB,(int32_t)idx,j);
+      if (hud_hit_rect(x,y,460,48+i*24,116,22)) HIT(RVN_HUD_HIT_SPELL_ROW,(int32_t)idx,-1);
+    }
+    for (int i = 0; i < HUD_TALISMAN_COUNT; ++i) {
+      int rx = HUD_TALISMAN_X + (i % 4) * HUD_TALISMAN_X_STEP;
+      int ry = HUD_TALISMAN_Y + (i / 4) * HUD_TALISMAN_Y_STEP;
+      if (hud_hit_rect(x,y,rx,ry,HUD_TALISMAN_W,HUD_TALISMAN_H)) HIT(RVN_HUD_HIT_TALISMAN_ADD,i,-1);
+    }
+    if (hud_hit_rect(x,y,462,HUD_TALISMAN_ACTION_Y,80,18)) HIT(RVN_HUD_HIT_TALISMAN_CAST,-1,-1);
+    if (hud_hit_rect(x,y,548,HUD_TALISMAN_ACTION_Y,80,18)) HIT(RVN_HUD_HIT_TALISMAN_CLEAR,-1,-1);
+  } else if (tab == 3) {
+    if (hud_hit_rect(x,y,590,256,18,16)) HIT(RVN_HUD_HIT_MAP_ZOOM_IN,-1,-1);
+    if (hud_hit_rect(x,y,610,256,18,16)) HIT(RVN_HUD_HIT_MAP_ZOOM_OUT,-1,-1);
+  } else if (tab == 4) {
+    if (hud_hit_rect(x,y,466,276,36,18)) HIT(RVN_HUD_HIT_SCROLL_PREV,-1,-1);
+    if (hud_hit_rect(x,y,590,276,36,18)) HIT(RVN_HUD_HIT_SCROLL_NEXT,-1,-1);
+  }
+  if (x >= 452 || y >= 420) HIT(RVN_HUD_HIT_CHROME_CONSUME,-1,-1);
+#undef HIT
+  return 0;
+}
+
+void rvn_hud_art_draw_cursor(const struct rvn_hud_art *art, struct rvn_frame *fb,
+                             int32_t fb_x, int32_t fb_y, enum rvn_cursor_kind kind)
+{
+  static const char *const shapes[6][14] = {
+    {"#             ","##            ","#o#           ","#oo#          ","#ooo#         ","#oooo#        ","#ooooo#       ","#oooooo#      ","#oooo####     ","#oo#o#        ","#o# #o#       ","##  #o#       ","#    ##       ","              "},
+    {" #         #  "," oo       oo  ","  oo     oo   ","   oo   oo    ","    oo oo     ","     ooo      ","      o       ","     ooo      ","    oo oo     ","   oo   oo    ","  ###   ###   ","   o     o    ","  #       #   ","              "},
+    {"   ########   ","  #oooooooo#  "," #oooooooooo# "," #oooooooooo# "," #oooooooooo# "," #oooooooooo# "," #oooooooooo# ","  #oooooooo#  ","   ####oo##   ","      #o#     ","     #o#      ","    ##        ","              ","              "},
+    {"     ####     ","    #oooo#    ","     #oo#     ","   ##oooo##   ","  #oooooooo#  "," #oooooooooo# "," #oooooooooo# "," #oooooooooo# "," #oooooooooo# ","  #oooooooo#  ","   ########   ","              ","              ","              "},
+    {"    ######    ","   #oooooo#   ","  #oo####oo#  "," #oo#    #oo# "," #oo#    #oo# "," #oo#    #oo# "," #oo#    #oo# "," #oo#    #oo# "," #oo#    #oo# "," #oo#    #oo# "," #oo#    #oo# "," #oo######oo# "," ############ ","              "},
+    {"      o       ","      o       ","  o   o   o   ","   o  o  o    ","    o o o     ","     ooo      ","ooooooooooooo ","     ooo      ","    o o o     ","   o  o  o    ","  o   o   o   ","      o       ","      o       ","              "}
+  };
+  static const uint8_t colors[6][3]={{255,210,90},{210,45,55},{255,210,90},
+                                     {255,210,90},{80,220,235},{190,120,255}};
+  (void)art;
+  if (!fb || !fb->px || !fb->w || !fb->h) return;
+  unsigned k=(unsigned)kind < 6u ? (unsigned)kind : 0u;
+  for (int y=0;y<14;++y) for (int x=0;x<14;++x) {
+    char ch=shapes[k][y][x];
+    int64_t px=(int64_t)fb_x+x, py=(int64_t)fb_y+y;
+    if (ch == ' ' || px < 0 || py < 0 || px >= fb->w || py >= fb->h) continue;
+    size_t off=((size_t)py*fb->w+(size_t)px)*4u;
+    fb->px[off]=ch=='#' ? 45 : colors[k][0];
+    fb->px[off+1]=ch=='#' ? 32 : colors[k][1];
+    fb->px[off+2]=ch=='#' ? 24 : colors[k][2];
+    fb->px[off+3]=255;
+  }
 }

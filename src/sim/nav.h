@@ -9,6 +9,7 @@
 #define RVN_NAV_DEFAULT_INTERACT_DIST 128
 #define RVN_NAV_DEFAULT_TARGET_DIST 256
 #define RVN_NAV_TARGET_NONE UINT32_MAX
+#define RVN_NAV_MAX_WAYPOINTS 32u
 
 struct rvn_hash;
 struct rvn_world_view;
@@ -27,6 +28,9 @@ struct rvn_nav_actor {
   int32_t goal_x, goal_y;
   uint8_t has_goal;
   uint8_t moving;
+  int32_t path_x[RVN_NAV_MAX_WAYPOINTS], path_y[RVN_NAV_MAX_WAYPOINTS];
+  uint8_t path_count, path_idx, path_replanned;
+  uint8_t path_partial, path_replans;
 };
 
 const char *rvn_facing_name(enum rvn_facing f);
@@ -40,6 +44,8 @@ int rvn_nav_screen_to_world(const struct rvn_world_view *view, uint32_t vw,
                             uint32_t vh, int32_t sx, int32_t sy, int32_t plane_z,
                             int32_t *out_wx, int32_t *out_wy);
 int rvn_nav_set_goal(struct rvn_nav_actor *actor, int32_t gx, int32_t gy);
+int rvn_nav_plan_goal(struct rvn_nav_actor *actor, const struct rvn_walkmap *wm,
+                      int32_t gx, int32_t gy);
 void rvn_nav_clear_goal(struct rvn_nav_actor *actor);
 /* Movement axes use full deflection +/-RVN_NAV_AXIS_MAX. */
 enum rvn_walk_err rvn_nav_step(struct rvn_nav_actor *actor,

@@ -71,6 +71,8 @@ struct rvn_ui_font_spec {
   uint8_t has_draw_mode;
 };
 
+struct rvn_hud_sidepane;
+
 struct rvn_ui_hud_state {
   int32_t hp, max_hp;
   int32_t stamina, max_stamina;
@@ -85,6 +87,8 @@ struct rvn_ui_hud_state {
   int32_t target_stamina, target_max_stamina;
   const char *target_model_path;
   const char *prev_area_name;
+  uint32_t gold;
+  const struct rvn_hud_sidepane *sidepane;
 };
 
 const char *rvn_ui_component(void);

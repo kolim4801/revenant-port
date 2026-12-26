@@ -51,6 +51,31 @@ static void build_test_wav(uint8_t *wav)
         write_u16_le(wav + 44 + i * 2, (uint16_t)(int16_t)(((i % 64) - 32) * 500));
 }
 
+static void mixer_limiter_gate(void)
+{
+    int16_t samples[2] = {18000, 18000}, pcm[2];
+    struct rvn_audio_clip clip = {
+        .samples = samples, .frame_count = 1, .sample_rate = RVN_AUDIO_RATE,
+        .orig_sample_rate = RVN_AUDIO_RATE, .orig_channels = 2,
+    };
+    struct rvn_audio_mixer m;
+    uint32_t id;
+
+    rvn_audio_mixer_init(&m);
+    rvn_audio_mixer_set_volumes(&m, 100, 100, 100);
+    CHECK(rvn_audio_mixer_play(&m, &clip, 100, 0, 0, &id) == RVN_AUDIO_OK);
+    CHECK(rvn_audio_mixer_play(&m, &clip, 100, 0, 0, &id) == RVN_AUDIO_OK);
+    rvn_audio_mixer_render(&m, pcm, 1);
+    CHECK(pcm[0] == 30000 && pcm[1] == 30000);
+
+    samples[0] = samples[1] = 20000;
+    rvn_audio_mixer_set_reverb(&m, 20, 40);
+    CHECK(rvn_audio_mixer_play(&m, &clip, 100, 0, 0, &id) == RVN_AUDIO_OK);
+    CHECK(rvn_audio_mixer_play(&m, &clip, 100, 0, 0, &id) == RVN_AUDIO_OK);
+    rvn_audio_mixer_render(&m, pcm, 1);
+    CHECK(pcm[0] == 29000 && pcm[1] == 29000);
+}
+
 static void synthetic_gate(void)
 {
     uint8_t wav[44 + WAV_DATA_BYTES];
@@ -111,6 +136,92 @@ static void synthetic_gate(void)
     CHECK(rvn_audio_mixer_play(&m, &clip, 100, 0, 1, &id2) == RVN_AUDIO_ERR_LIMIT);
     rvn_audio_mixer_stop(&m, id1);
     CHECK(rvn_audio_mixer_play(&m, &clip, 100, 0, 1, &id2) == RVN_AUDIO_OK);
+
+    rvn_audio_mixer_stop_all(&m);
+    struct rvn_audio_movie_buf *mb = rvn_audio_movie_buf_create(2048);
+    CHECK(mb != NULL);
+    uint8_t mono[128], stereo[3000 * 4];
+    for (unsigned i = 0; i < sizeof mono; ++i)
+        mono[i] = (uint8_t)(i * 255u / 127u);
+    memset(stereo, 0x7f, sizeof stereo);
+    CHECK(rvn_audio_movie_buf_push(mb, mono, sizeof mono, 22050, 1, 8) == 0);
+    CHECK(rvn_audio_movie_buf_queued(mb) > 0);
+    rvn_audio_mixer_set_movie_buf(&m, mb);
+    rvn_audio_mixer_render(&m, pcm, 512);
+    CHECK(pcm_energy(pcm, 512) > 0);
+    CHECK(rvn_audio_movie_buf_push(mb, stereo, sizeof stereo, 44100, 2, 16) == 0);
+    CHECK(rvn_audio_movie_buf_queued(mb) == 3000u);
+    rvn_audio_movie_buf_clear(mb);
+    CHECK(rvn_audio_movie_buf_queued(mb) == 0);
+    CHECK(rvn_audio_movie_buf_push(NULL, mono, sizeof mono, 22050, 1, 8) == -1);
+    CHECK(rvn_audio_movie_buf_push(mb, NULL, sizeof mono, 22050, 1, 8) == -1);
+    CHECK(rvn_audio_movie_buf_push(mb, mono, sizeof mono, 0, 1, 8) == -1);
+    CHECK(rvn_audio_movie_buf_push(mb, mono, sizeof mono, 22050, 0, 8) == -1);
+    CHECK(rvn_audio_movie_buf_push(mb, mono, sizeof mono, 22050, 1, 24) == -1);
+    CHECK(rvn_audio_movie_buf_queued(NULL) == 0);
+    rvn_audio_movie_buf_clear(NULL);
+    rvn_audio_movie_buf_destroy(NULL);
+    rvn_audio_mixer_set_movie_buf(&m, NULL);
+    rvn_audio_movie_buf_destroy(&mb);
+    CHECK(mb == NULL);
+
+    uint8_t gain, wet, decay;
+    int8_t pan;
+    rvn_audio_compute_spatial(0, 0, 500, 90, &gain, &pan);
+    CHECK(gain == 90 && pan == 0);
+    rvn_audio_compute_spatial(-250, 0, 500, 100, &gain, &pan);
+    CHECK(pan < 0 && gain > 0 && gain < 100);
+    rvn_audio_compute_spatial(250, 0, 500, 100, &gain, &pan);
+    CHECK(pan > 0 && gain > 0 && gain < 100);
+    rvn_audio_compute_spatial(500, 0, 500, 100, &gain, &pan);
+    CHECK(gain == 0);
+    rvn_audio_compute_spatial(INT32_MAX, INT32_MIN, 500, 100, &gain, &pan);
+    CHECK(gain == 0);
+    rvn_audio_compute_spatial(250, 0, 0, 90, &gain, &pan);
+    CHECK(gain == 90 && pan == 0);
+    rvn_audio_compute_spatial(0, 0, 500, 210, &gain, &pan);
+    CHECK(gain == 210 && pan == 0);
+    rvn_audio_compute_spatial(250, 0, 500, 210, &gain, &pan);
+    CHECK(gain == 105 && pan == 50);
+
+    for (int32_t env = 0; env < 26; ++env) {
+        rvn_audio_eax_reverb_params(env, &wet, &decay);
+        CHECK(wet <= 100 && decay <= 85);
+        if (env == 15) CHECK(wet == 0);
+        if (env == 8) CHECK(wet > 0 && decay > 0);
+    }
+    rvn_audio_eax_reverb_params(-1, &wet, &decay);
+    CHECK(wet == 0 && decay == 0);
+    rvn_audio_eax_reverb_params(99, &wet, &decay);
+    CHECK(wet == 0 && decay == 0);
+
+    rvn_audio_mixer_init(&m);
+    CHECK(rvn_audio_mixer_play(&m, &clip, 100, 0, 0, &id1) == RVN_AUDIO_OK);
+    rvn_audio_mixer_render(&m, pcm, 512);
+    uint64_t dry_digest = rvn_audio_pcm_digest(pcm, 512);
+    rvn_audio_mixer_init(&m);
+    rvn_audio_mixer_set_reverb(&m, 0, 0);
+    CHECK(rvn_audio_mixer_play(&m, &clip, 100, 0, 0, &id1) == RVN_AUDIO_OK);
+    rvn_audio_mixer_render(&m, pcm, 512);
+    CHECK(rvn_audio_pcm_digest(pcm, 512) == dry_digest);
+
+    int16_t impulse_pcm[2] = {30000, 30000};
+    struct rvn_audio_clip impulse = {
+        .samples = impulse_pcm, .frame_count = 1, .sample_rate = RVN_AUDIO_RATE,
+        .orig_sample_rate = RVN_AUDIO_RATE, .orig_channels = 2,
+    };
+    int16_t tail[2048 * 2];
+    rvn_audio_mixer_init(&m);
+    rvn_audio_eax_reverb_params(8, &wet, &decay);
+    rvn_audio_mixer_set_reverb(&m, wet, decay);
+    CHECK(rvn_audio_mixer_play(&m, &impulse, 100, 0, 0, &id1) == RVN_AUDIO_OK);
+    for (unsigned i = 0; i < 8; ++i)
+        rvn_audio_mixer_render(&m, pcm, 512);
+    rvn_audio_mixer_render(&m, tail, 2048);
+    CHECK(pcm_energy(tail, 2048) > 0);
+    rvn_audio_mixer_stop_all(&m);
+    rvn_audio_mixer_render(&m, tail, 2048);
+    CHECK(pcm_energy(tail, 2048) == 0);
 
     char path[64];
     CHECK(rvn_audio_track_filename(2, path, sizeof path) >= 0);
@@ -276,6 +387,7 @@ static void owner_gate(const char *root)
 int main(int argc, char **argv)
 {
     const char *root = argc > 1 && argv[1][0] ? argv[1] : getenv("RVN_OWNER_DIR");
+    mixer_limiter_gate();
     synthetic_gate();
     if (root && root[0])
         owner_gate(root);

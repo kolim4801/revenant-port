@@ -11,6 +11,11 @@
 struct rvn_sav;
 struct rvn_vfs;
 
+/* Retail script relative-distance offset (exterior/reverse axis vs CanSee forward).
+ * Matches door scripts where positive dist is outside and negative dist steps inside. */
+void rvn_script_polar_offset(uint8_t face_256, int32_t dist, int32_t angle_off,
+                             int32_t *out_dx, int32_t *out_dy);
+
 #define RVN_SCRIPT_MAX_OPS_PER_TICK 256u
 #define RVN_SCRIPT_FADE_TICKS 16u
 #define RVN_SCRIPT_MAX_FRAMES 32u
@@ -68,6 +73,8 @@ enum rvn_script_event_kind {
     RVN_SCRIPT_EV_MESSAGE
 };
 
+enum { RVN_SCRIPT_EVF_POLAR = 1u, RVN_SCRIPT_EVF_2D = 2u };
+
 enum rvn_script_vm_state {
     RVN_SCRIPT_VM_IDLE = 0,
     RVN_SCRIPT_VM_RUNNING,
@@ -75,7 +82,8 @@ enum rvn_script_vm_state {
     RVN_SCRIPT_VM_WAIT_FADE,
     RVN_SCRIPT_VM_WAIT_RESPONSE,
     RVN_SCRIPT_VM_DONE,
-    RVN_SCRIPT_VM_FAULT
+    RVN_SCRIPT_VM_FAULT,
+    RVN_SCRIPT_VM_WAIT_BUYSELL
 };
 
 struct rvn_script_trigger {
@@ -93,12 +101,16 @@ struct rvn_script_doc {
     struct rvn_def def;
 };
 
+struct rvn_script_data_init { char name[RVN_SCRIPT_NAME_CAP]; int32_t value; };
+
 /* Owns parsed .s documents and their trigger index. */
 struct rvn_script_bank {
     struct rvn_script_doc *docs;
     size_t doc_count, doc_cap;
     struct rvn_script_trigger *triggers;
     size_t trigger_count, trigger_cap;
+    struct rvn_script_data_init *data_inits;
+    size_t data_init_count, data_init_cap;
 };
 
 struct rvn_script_var {
@@ -117,7 +129,7 @@ struct rvn_script_event {
     char key[RVN_SCRIPT_NAME_CAP];
     char text[RVN_SCRIPT_TEXT_CAP];
     int32_t x, y, z, value;
-    uint8_t nowait;
+    uint8_t nowait, flags;
 };
 
 struct rvn_script_frame {
@@ -132,6 +144,8 @@ struct rvn_script_query_ctx {
     int (*get_actor_stat)(void *user, const char *actor, const char *stat_name,
                           int32_t *out_val);
     int (*get_actor_pos)(void *user, const char *actor, int32_t *x, int32_t *y, int32_t *z);
+    int (*get_actor_str)(void *user, const char *actor, const char *prop, char *buf, size_t cap);
+    int (*get_actor_face)(void *user, const char *actor, uint8_t *out_face_256);
 };
 
 /* Deterministic fixed-tick execution state with a borrowed script bank. */
@@ -179,6 +193,8 @@ void rvn_script_bank_hash(const struct rvn_script_bank *bank, struct rvn_hash *h
 uint64_t rvn_script_bank_digest(const struct rvn_script_bank *bank);
 
 void rvn_script_vm_init(struct rvn_script_vm *vm, const struct rvn_script_bank *bank);
+enum rvn_script_err rvn_script_vm_apply_bank_defaults(struct rvn_script_vm *vm);
+void rvn_script_vm_finish_buysell(struct rvn_script_vm *vm);
 void rvn_script_vm_free(struct rvn_script_vm *vm);
 void rvn_script_vm_clear_events(struct rvn_script_vm *vm);
 enum rvn_script_err rvn_script_vm_set_var(struct rvn_script_vm *vm, const char *name,

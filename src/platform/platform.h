@@ -31,9 +31,10 @@ int rvn_platform_window_drop_gl(void);
 
 /* --- Fixed-tick run loop (L0-2) -------------------------------------------
  * Windowed mode paces ticks against the SDL performance counter and sleeps
- * to the next deadline. max_ticks > 0 switches to the headless path: a
- * virtual clock advances exactly to each deadline, so the tick sequence is
- * identical on every machine and no wall clock touches the sim (D-010).
+ * to the next tick or presentation deadline. max_ticks > 0 switches to the
+ * headless path: a virtual clock advances exactly to each deadline, so the
+ * tick sequence is identical on every machine and no wall clock touches the
+ * sim (D-010).
  * Tick rate is provisional 30/s until OPEN-016 resolves the original timing. */
 struct rvn_loop_cfg {
   uint32_t tick_rate; /* ticks per second, 1..240 */
@@ -55,6 +56,9 @@ struct rvn_loop_cfg {
                                                       * headless path (no
                                                       * event source there) */
   void *ud;
+  uint32_t present_rate; /* 0 = auto display refresh clamped 60..144 (fallback 60) */
+  /* Optional; takes precedence over on_present and enables independent pacing. */
+  void (*on_present_interp)(uint64_t tick_index, float alpha, void *ud);
 };
 
 /* Returns 0 after a completed run (quit event or max_ticks reached), -1 on
@@ -76,6 +80,7 @@ void rvn_mutex_unlock(struct rvn_mutex *m);
 struct rvn_cond *rvn_cond_create(void);
 void rvn_cond_destroy(struct rvn_cond *c);
 void rvn_cond_signal(struct rvn_cond *c);
+void rvn_cond_broadcast(struct rvn_cond *c);
 void rvn_cond_wait(struct rvn_cond *c, struct rvn_mutex *m);
 
 struct rvn_thread *rvn_thread_create(rvn_thread_fn fn, const char *name, void *ud);

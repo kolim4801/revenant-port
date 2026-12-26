@@ -211,12 +211,19 @@ int rvn_cgsr_i3d_state_closes_loop(const struct rvn_cgsr *c, uint32_t state_inde
 void rvn_cgsr_i3d_tex_bank_free(struct rvn_cgsr_i3d_tex_bank *tb);
 enum rvn_cgsr_err rvn_cgsr_i3d_tex_bank_decode(const struct rvn_cgsr *c,
     struct rvn_cgsr_i3d_tex_bank *out);
+/* I3D objects and eval_trs bone slots correspond 1:1 at indices 0..oc-1.
+ * Find the first case-insensitive object-name match across all objects. */
+int rvn_cgsr_i3d_find_object(const struct rvn_cgsr *c, const char *name_ci,
+                             uint32_t *out_idx);
 enum rvn_cgsr_err rvn_cgsr_i3d_eval_trs(const struct rvn_cgsr *c,
     uint32_t state_index, float frame, int loop,
     struct rvn_cgsr_i3d_trs *out_bones, uint32_t bone_cap, uint32_t *out_count);
 void rvn_cgsr_i3d_blend_trs(const struct rvn_cgsr_i3d_trs *a,
     const struct rvn_cgsr_i3d_trs *b, uint32_t count, float alpha,
     struct rvn_cgsr_i3d_trs *out);
+/* Write a row-major affine transform from the bone's local space to model space. */
+int rvn_cgsr_i3d_bone_matrix(const struct rvn_cgsr_i3d_trs *bones,
+    uint32_t bone_count, uint32_t bone_idx, float out_mat[16]);
 /* Case-insensitive object-name matches in the first 64 objects; invalid data returns 0. */
 uint64_t rvn_cgsr_i3d_object_mask(const struct rvn_cgsr *c, const char *name_ci);
 uint32_t rvn_cgsr_i3d_script_count(const struct rvn_cgsr *c);
@@ -243,6 +250,13 @@ enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_gbuf(const struct rvn_cgsr *c,
     const struct rvn_cgsr_i3d_tex_bank *tex_opt, int light_mode,
     uint8_t *dst_rgba, float *out_depth_px, int8_t *out_normals,
     float *scratch_depth, int32_t w, int32_t h, int32_t regx, int32_t regy);
+/* Draw into the existing target using the parent raster's depth and projection. */
+enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_attach(const struct rvn_cgsr *c,
+    const struct rvn_cgsr_i3d_trs *bones, uint32_t bone_count,
+    const float attach_mat[16], float yaw_rad, float scale_mul,
+    const struct rvn_cgsr_i3d_tex_bank *tex_opt, int light_mode,
+    uint8_t *dst_rgba, float *out_depth_px, int8_t *out_normals,
+    float *shared_depth, int32_t w, int32_t h, int32_t regx, int32_t regy);
 enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_masked(const struct rvn_cgsr *c,
     const struct rvn_cgsr_i3d_trs *bones, uint32_t bone_count,
     float yaw_rad, float scale_mul, int clamp_to_bounds, uint64_t hidden_obj_mask,

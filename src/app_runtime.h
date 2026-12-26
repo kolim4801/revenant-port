@@ -29,6 +29,8 @@
 
 #define RVN_APP_MAX_NPCS 64u
 #define RVN_APP_MAX_PENDING_SPELLS 8u
+#define RVN_APP_EXTRA_SFX_CAP 64u
+#define RVN_APP_SFX_MISS_CAP 32u
 
 enum rvn_app_seat_archetype {
     RVN_APP_HERO_LOCKE = 0,
@@ -101,6 +103,7 @@ struct rvn_app_runtime {
     struct rvn_app_live_cfg cfg;
     struct rvn_screen_mgr screen;
     struct rvn_campaign *campaign;
+    uint32_t campaign_gen;
     const struct rvn_char_catalog *char_catalog; /* Borrowed, read-only. */
     struct rvn_coop_world coop;
     struct rvn_combatant coop_combatants[RVN_ENDLESS_MAX_SEATS];
@@ -135,8 +138,10 @@ struct rvn_app_runtime {
     struct rvn_audio_device *audio_dev;
     struct rvn_hud_art *hud_art;
     struct rvn_audio_area_map *area_music;
-    struct rvn_audio_stream music_stream;
-    int music_open;
+    struct rvn_audio_stream music_streams[2];
+    uint8_t music_slot_open[2];
+    uint8_t music_active_slot;
+    uint32_t music_track_no;
     char music_area[RVN_AUDIO_NAME_CAP];
     struct rvn_audio_clip sfx[RVN_SFX_COUNT];
     uint8_t sfx_loaded[RVN_SFX_COUNT];
@@ -145,15 +150,26 @@ struct rvn_app_runtime {
     struct rvn_app_vfx_anchor vfx_anchors[16];
     uint32_t vfx_anchor_evict;
     uint32_t selected_spell_variant;
-    struct rvn_audio_clip extra_sfx[16];
-    char extra_sfx_name[16][32];
+    struct rvn_audio_clip extra_sfx[RVN_APP_EXTRA_SFX_CAP];
+    char extra_sfx_name[RVN_APP_EXTRA_SFX_CAP][32];
     uint32_t extra_sfx_count;
     uint32_t extra_sfx_evict;
+    char sfx_miss_name[RVN_APP_SFX_MISS_CAP][32];
+    uint32_t sfx_miss_count;
+    uint32_t sfx_miss_cursor;
+    struct rvn_vfs *sfx_dir_vfs;
+    struct rvn_vfs *sfx_rvr_vfs;
+    struct rvn_vfs *speech_rvm_vfs;
+    struct rvn_audio_clip speech_clip;
+    uint32_t speech_voice_id;
     struct rvn_smk *movie;
     uint8_t *movie_rgba;
     uint32_t movie_w, movie_h;
     uint64_t movie_frame_us, movie_accum_us;
     int movie_active_intro;
+    struct rvn_audio_movie_buf *movie_pcm;
+    uint32_t movie_audio_track;
+    uint8_t movie_has_audio;
 
     enum rvn_app_save_op pending_save_op;
     uint32_t pending_save_slot;
@@ -173,6 +189,9 @@ struct rvn_app_runtime {
     uint64_t total_procs;
     struct rvn_app_pending_spell pending_spells[RVN_APP_MAX_PENDING_SPELLS];
     uint64_t runtime_digest;
+    char pending_player_summon[48];
+    uint8_t pending_player_teleport; /* 1=short forward teleport, 2=recall to Keep */
+    int32_t pending_special_mana_cost;
 };
 
 /* Create the runtime for the given configuration and viewport. */
@@ -245,6 +264,8 @@ int rvn_app_runtime_quick_save(struct rvn_app_runtime *rt,
                                const struct rvn_nav_actor *nav_opt, const char *path);
 
 /* Restore a quick save atomically. Active Abyssal floors require world and walkmap targets. */
+int rvn_app_runtime_export_retail_sav(const struct rvn_app_runtime *rt, const char *path);
+int rvn_app_runtime_import_retail_sav(struct rvn_app_runtime *rt, const char *path);
 int rvn_app_runtime_quick_load(struct rvn_app_runtime *rt,
                                struct rvn_world *world_opt,
                                struct rvn_walkmap *wm_opt,
@@ -274,6 +295,20 @@ void rvn_app_runtime_sync_area_music(struct rvn_app_runtime *rt, const char *are
 /* Trigger a loaded combat/spell/footstep sound effect via the software mixer. */
 void rvn_app_runtime_play_sfx(struct rvn_app_runtime *rt, enum rvn_app_sfx sfx);
 
+/* Play a retail dialogue voice clip (Sound/english/<tag>.mp3) if present.
+ * Stops any prior speech line first. Returns clip duration in 30 Hz ticks (0 if unavailable). */
+uint32_t rvn_app_runtime_play_speech_mp3(struct rvn_app_runtime *rt, const char *dialog_tag);
+/* Stop any currently playing dialogue speech voice line. */
+void rvn_app_runtime_stop_speech(struct rvn_app_runtime *rt);
+
+int rvn_app_runtime_cast_npc_spell(struct rvn_app_runtime *rt,
+                                   struct rvn_combatant *caster,
+                                   struct rvn_combatant *target,
+                                   const char *spell_name,
+                                   const struct rvn_char_catalog *chars,
+                                   struct rvn_rng *rng,
+                                   char *out_summon_char, size_t summon_cap);
+
 /* Play an SMK movie by filename or relative path (searching data_dir and Disk2/). */
 int rvn_app_runtime_play_movie(struct rvn_app_runtime *rt, const char *filename_or_path);
 
@@ -286,5 +321,7 @@ void rvn_app_runtime_sync_vfx(struct rvn_app_runtime *rt, struct rvn_vfx_system 
 void rvn_app_runtime_select_spell(struct rvn_app_runtime *rt, uint32_t variant_idx);
 void rvn_app_runtime_cycle_spell(struct rvn_app_runtime *rt, int32_t delta);
 void rvn_app_runtime_play_effect_wav(struct rvn_app_runtime *rt, const char *effect_name);
+void rvn_app_runtime_play_effect_wav_at(struct rvn_app_runtime *rt, const char *effect_name,
+                                       int32_t dx, int32_t dy, int32_t max_dist, uint8_t base_gain);
 
 #endif

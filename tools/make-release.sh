@@ -55,6 +55,10 @@ make_binary() {
     for doc in $docs; do install -m 644 -- "$repo/$doc" "$work/tree/$name/$doc"; done
     install -m 755 -- "$client" "$work/tree/$name/revenantport"
     install -m 755 -- "$editor" "$work/tree/$name/revenant-editor"
+    mkdir -p "$work/tree/$name/tools/install" "$work/tree/$name/manifests"
+    install -m 755 -- "$repo/tools/install/revenantport-install.sh" "$work/tree/$name/tools/install/revenantport-install.sh"
+    install -m 755 -- "$repo/tools/install.sh" "$work/tree/$name/install.sh"
+    install -m 644 -- "$repo/manifests/gog-1.22l-en-installed.sha256" "$work/tree/$name/manifests/gog-1.22l-en-installed.sha256"
     "$stripper" "$work/tree/$name/revenantport" "$work/tree/$name/revenant-editor"
     pack "$name"
 }

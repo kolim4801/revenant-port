@@ -93,6 +93,93 @@ static void synthetic(void)
     rvn_sav_free(&sav);
 }
 
+static void synthetic_chr_stats(void)
+{
+    enum { TAIL_AT = 44, STATS_AT = TAIL_AT + 37, ANIM_AT = STATS_AT + 3 * 8 };
+    static const uint8_t chr_tail[] = {
+        [36] = 3,
+        250, 0, 0, 0, 'H' ^ 0x80, 'L' ^ 0x80, 'T' ^ 0x80, 0x80,
+        0, 0, 0, 0x80, 'A' ^ 0x80, '1' ^ 0x80, 'B' ^ 0x80, '2' ^ 0x80,
+        10, 0, 0, 0, 'H' ^ 0x80, 'L' ^ 0x80, 'T' ^ 0x80, 0x80,
+        1, 4, 'w', 'a', 'l', 'k', 0xab,
+    };
+    uint8_t bytes[TAIL_AT + sizeof chr_tail];
+    memcpy(bytes, chr_bytes, TAIL_AT);
+    bytes[16] = sizeof bytes - 20;
+    memcpy(bytes + TAIL_AT, chr_tail, sizeof chr_tail);
+
+    struct rvn_chr chr = {0};
+    struct rvn_chr_stat stat;
+    int32_t value = 0;
+    char anim[5];
+    chr_round_trip(bytes, sizeof bytes, &chr);
+    CHECK(rvn_chr_stat_count(&chr) == 3);
+    CHECK(rvn_chr_stat_at(&chr, 0, &stat) && strcmp(stat.tag, "HLT") == 0 &&
+          stat.value == 250);
+    CHECK(rvn_chr_stat_at(&chr, 1, &stat) && strcmp(stat.tag, "A1B2") == 0 &&
+          stat.value == INT32_MIN);
+    CHECK(!rvn_chr_stat_at(&chr, 3, &stat) && stat.value == INT32_MIN);
+    CHECK(!rvn_chr_stat_at(&chr, UINT32_MAX, &stat));
+    CHECK(!rvn_chr_stat_at(&chr, 0, NULL));
+    CHECK(rvn_chr_find_stat(&chr, "hLt", &value) && value == 250);
+    CHECK(rvn_chr_find_stat(&chr, "a1b2", &value) && value == INT32_MIN);
+    CHECK(!rvn_chr_find_stat(&chr, "HL", &value) && value == INT32_MIN);
+    CHECK(!rvn_chr_find_stat(&chr, "A1B2X", &value));
+    CHECK(!rvn_chr_find_stat(&chr, NULL, &value));
+    CHECK(!rvn_chr_find_stat(&chr, "HLT", NULL));
+    CHECK(!rvn_chr_set_stat(&chr, "MAN", 42));
+    CHECK(rvn_chr_anim_state(&chr, anim, sizeof anim) && strcmp(anim, "walk") == 0);
+    CHECK(!rvn_chr_anim_state(&chr, anim, 4) && strcmp(anim, "walk") == 0);
+    CHECK(!rvn_chr_anim_state(&chr, NULL, sizeof anim));
+
+    CHECK(rvn_chr_set_stat(&chr, "hlt", -2));
+    const uint8_t updated[] = {0xfe, 0xff, 0xff, 0xff};
+    memcpy(bytes + STATS_AT, updated, sizeof updated);
+    uint8_t *written = NULL;
+    size_t written_len = 0;
+    CHECK(rvn_chr_write(&chr, &written, &written_len) == RVN_SAVE_OK);
+    CHECK(written_len == sizeof bytes && memcmp(written, bytes, sizeof bytes) == 0);
+    CHECK(rvn_chr_parse(written, written_len, &chr) == RVN_SAVE_OK);
+    free(written);
+    CHECK(rvn_chr_find_stat(&chr, "HLT", &value) && value == -2);
+    CHECK(rvn_chr_stat_at(&chr, 2, &stat) && stat.value == 10);
+
+    for (size_t len = 0; len < ANIM_AT + 6 - TAIL_AT; ++len) {
+        chr.tail_len = len;
+        if (len < ANIM_AT - TAIL_AT) {
+            CHECK(rvn_chr_stat_count(&chr) == 0);
+            CHECK(!rvn_chr_stat_at(&chr, 0, &stat));
+            CHECK(!rvn_chr_find_stat(&chr, "HLT", &value));
+            CHECK(!rvn_chr_set_stat(&chr, "HLT", 1));
+        } else {
+            CHECK(rvn_chr_stat_count(&chr) == 3);
+        }
+        CHECK(!rvn_chr_anim_state(&chr, anim, sizeof anim));
+    }
+    chr.tail_len = sizeof chr_tail;
+    const size_t last_tag = ANIM_AT - TAIL_AT - 4;
+    chr.tail[last_tag] = 'h' ^ 0x80;
+    CHECK(rvn_chr_stat_count(&chr) == 0);
+    CHECK(!rvn_chr_set_stat(&chr, "HLT", 1));
+    chr.tail[last_tag] = 0x80;
+    CHECK(rvn_chr_stat_count(&chr) == 0);
+    chr.tail[last_tag] = chr_tail[last_tag];
+    chr.tail[last_tag + 1] = 0x80;
+    CHECK(rvn_chr_stat_count(&chr) == 0);
+    chr.tail[last_tag + 1] = chr_tail[last_tag + 1];
+
+    const size_t anim_at = ANIM_AT - TAIL_AT;
+    chr.tail[anim_at] = 2;
+    CHECK(!rvn_chr_anim_state(&chr, anim, sizeof anim));
+    chr.tail[anim_at] = 1;
+    chr.tail[anim_at + 2] = 0x7f;
+    CHECK(!rvn_chr_anim_state(&chr, anim, sizeof anim));
+    CHECK(strcmp(anim, "walk") == 0);
+    rvn_chr_free(&chr);
+    CHECK(rvn_chr_stat_count(&chr) == 0);
+    CHECK(!rvn_chr_anim_state(NULL, anim, sizeof anim));
+}
+
 static void chr_parse_error(const uint8_t *buf, size_t len, struct rvn_chr *chr,
                             enum rvn_save_err expected)
 {
@@ -235,6 +322,7 @@ static void owner_corpus(const char *root)
     struct rvn_vfs *vfs = malloc(sizeof *vfs);
     size_t chrs = 0, savs = 0;
     int ahkuilon_save = 0, demo_save = 0;
+    int seen_burke = 0, seen_kate = 0;
 
     CHECK(vfs);
     for (size_t i = 0; i < sizeof sources / sizeof sources[0]; ++i) {
@@ -265,7 +353,26 @@ static void owner_corpus(const char *root)
             CHECK(rvn_vfs_read(vfs, file, RVN_SAVE_MAX_BYTES, &buf, &len) == RVN_VFS_OK);
             if (character) {
                 struct rvn_chr chr = {0};
+                int32_t hlt, fat, man, lev, strn;
+                char anim[256];
                 chr_round_trip(buf, len, &chr);
+                CHECK(rvn_chr_stat_count(&chr) == 90u);
+                CHECK(rvn_chr_find_stat(&chr, "HLT", &hlt) && hlt > 0);
+                CHECK(rvn_chr_find_stat(&chr, "FAT", &fat));
+                CHECK(rvn_chr_find_stat(&chr, "MAN", &man));
+                CHECK(rvn_chr_find_stat(&chr, "LEV", &lev));
+                CHECK(rvn_chr_find_stat(&chr, "STRN", &strn));
+                CHECK(rvn_chr_anim_state(&chr, anim, sizeof anim) && anim[0] != '\0');
+                const char *base = strrchr(file, '/');
+                base = base ? base + 1 : file;
+                if (equal_folded(base, "Burke.chr")) {
+                    CHECK(hlt == 250 && lev == 5 && strn == 28);
+                    seen_burke = 1;
+                }
+                if (equal_folded(base, "Kate.chr")) {
+                    CHECK(hlt == 220 && man == 170);
+                    seen_kate = 1;
+                }
                 rvn_chr_free(&chr);
                 ++chrs;
             } else {
@@ -301,12 +408,14 @@ static void owner_corpus(const char *root)
     }
     CHECK(chrs == 24 && savs == 2);
     CHECK(ahkuilon_save == 1 && demo_save == 1);
+    CHECK(seen_burke && seen_kate);
     free(vfs);
 }
 
 int main(int argc, char **argv)
 {
     synthetic();
+    synthetic_chr_stats();
     adversarial();
     const char *owner = getenv("RVN_OWNER_DIR");
     if ((!owner || !*owner) && argc > 1)

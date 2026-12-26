@@ -112,6 +112,54 @@ static uint64_t run_pad_sequence(void)
     rvn_ui_font_free(&font); rvn_frame_free(&fb); return rvn_screen_digest(&m);
 }
 
+static void test_options_extended(void)
+{
+    struct rvn_screen_mgr m;
+    struct rvn_screen_item items[8];
+    struct rvn_cmd confirm = pad_cmd(RVN_ACT_MENU_CONFIRM, RVN_EDGE_PRESS, 0);
+    struct rvn_cmd move = pad_cmd(RVN_ACT_MOVE_X, RVN_EDGE_PRESS, 24000);
+    rvn_screen_init(&m, 640, 480);
+    CHECK(rvn_screen_push(&m, RVN_SCREEN_OPTIONS) == 0);
+    CHECK(rvn_screen_items(&m, items, 8) == 8);
+    for (uint32_t i = 0; i < 4; ++i) {
+        m.focus[m.depth - 1] = i;
+        CHECK(rvn_screen_handle_cmd(&m, &confirm) == 1);
+    }
+    CHECK(m.opts.master_vol == 100 && m.opts.music_vol == 90);
+    CHECK(m.opts.backend_sw == 1 && m.opts.show_fps == 1);
+    m.focus[m.depth - 1] = 4;
+    CHECK(m.opts.gamma_x100 == 100 && rvn_screen_handle_cmd(&m, &confirm) == 1);
+    CHECK(m.opts.gamma_x100 == 120);
+    CHECK(rvn_screen_handle_cmd(&m, &move) == 1 && m.opts.gamma_x100 == 130);
+    move.value = -24000;
+    CHECK(rvn_screen_handle_cmd(&m, &move) == 1 && m.opts.gamma_x100 == 120);
+    m.opts.gamma_x100 = 60;
+    CHECK(rvn_screen_handle_cmd(&m, &move) == 1 && m.opts.gamma_x100 == 60);
+    m.opts.gamma_x100 = 180; move.value = 24000;
+    CHECK(rvn_screen_handle_cmd(&m, &move) == 1 && m.opts.gamma_x100 == 180);
+    m.focus[m.depth - 1] = 5;
+    CHECK(m.opts.violence_level == 2 && rvn_screen_handle_cmd(&m, &confirm) == 1);
+    CHECK(m.opts.violence_level == 3 && rvn_screen_handle_cmd(&m, &confirm) == 1);
+    CHECK(m.opts.violence_level == 0);
+    move.value = -24000;
+    CHECK(rvn_screen_handle_cmd(&m, &move) == 1 && m.opts.violence_level == 0);
+    move.value = 24000;
+    CHECK(rvn_screen_handle_cmd(&m, &move) == 1 && m.opts.violence_level == 1);
+    m.opts.violence_level = 3;
+    CHECK(rvn_screen_handle_cmd(&m, &move) == 1 && m.opts.violence_level == 3);
+    m.focus[m.depth - 1] = 6;
+    CHECK(m.opts.enhanced_gfx == 1 && rvn_screen_handle_cmd(&m, &confirm) == 1);
+    CHECK(m.opts.enhanced_gfx == 0 && rvn_screen_handle_cmd(&m, &confirm) == 1);
+    CHECK(m.opts.enhanced_gfx == 1 && rvn_screen_handle_cmd(&m, &move) == 1);
+    CHECK(m.opts.enhanced_gfx == 0);
+    uint64_t digest = rvn_screen_digest(&m);
+    CHECK(digest == rvn_screen_digest(&m));
+    ++m.opts.gamma_x100; CHECK(digest != rvn_screen_digest(&m)); --m.opts.gamma_x100;
+    --m.opts.violence_level; CHECK(digest != rvn_screen_digest(&m)); ++m.opts.violence_level;
+    m.opts.enhanced_gfx ^= 1u; CHECK(digest != rvn_screen_digest(&m));
+    m.opts.enhanced_gfx ^= 1u; CHECK(digest == rvn_screen_digest(&m));
+}
+
 static void test_controller_reachability_and_render(void)
 { uint64_t first = run_pad_sequence(), second = run_pad_sequence(); CHECK(first != 0 && first == second); }
 
@@ -398,6 +446,7 @@ static void test_endless_screens(void)
 int main(void)
 {
     test_controller_reachability_and_render();
+    test_options_extended();
     test_touch_suppression_regression();
     test_error_dismissal();
     test_endless_screens();

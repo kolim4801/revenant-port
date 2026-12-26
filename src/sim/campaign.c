@@ -257,6 +257,8 @@ enum rvn_campaign_err rvn_campaign_load_vfs(struct rvn_campaign *c, struct rvn_v
         if (!c->paused_triggers) return RVN_CAMPAIGN_ERR_OOM;
         c->paused_count = c->scripts.trigger_count;
     }
+    se = rvn_script_vm_apply_bank_defaults(&c->vm);
+    if (se != RVN_SCRIPT_OK) return map_script_err(se);
     if (c->dialog_count == 0) {
         enum rvn_campaign_err de = load_english_def(c, module_vfs);
         if (de != RVN_CAMPAIGN_OK) return de;
@@ -297,8 +299,11 @@ enum rvn_campaign_err rvn_campaign_load_vfs(struct rvn_campaign *c, struct rvn_v
         rvn_sav_free(&sav);
         if (err != RVN_CAMPAIGN_OK) return err;
     }
-    rvn_char_sheet_init(&c->sheet, &c->prog_rules,
-                        c->prog_rules.class_count ? c->prog_rules.classes[0].name : "Warrior", 1);
+    int32_t atk_lvl = 0;
+    if (rvn_script_vm_get_var(&c->vm, "__rvn_attack_level", &atk_lvl) && atk_lvl > 0)
+        c->attack_level = (uint32_t)atk_lvl;
+    const char *hero_class = rvn_prog_find_class(&c->prog_rules, "Revenant") ? "Revenant" : (c->prog_rules.class_count ? c->prog_rules.classes[0].name : "Warrior");
+    rvn_char_sheet_init(&c->sheet, &c->prog_rules, hero_class, 1);
     rvn_combatant_init(&c->hero, &c->combat_rules, &c->chars,
                        c->hero.name[0] ? c->hero.name : "Locke", 1, 1);
     rvn_char_sheet_apply_to_combatant(&c->sheet, &c->prog_rules, &c->combat_rules, &c->hero);
@@ -344,6 +349,8 @@ static int q_get_actor_stat(void *user, const char *actor, const char *stat_name
     else if (eq_ci(stat_name, "MAXMANA")) *out_val = c->hero.max_mana;
     else if (eq_ci(stat_name, "STAMINA") || eq_ci(stat_name, "FATIGUE")) *out_val = c->hero.stamina;
     else if (eq_ci(stat_name, "LEVEL")) *out_val = c->sheet.level;
+    else if (eq_ci(stat_name, "ATTACKLEVEL"))
+        *out_val = c->attack_level <= (uint32_t)INT32_MAX ? (int32_t)c->attack_level : INT32_MAX;
     else if (eq_ci(stat_name, "XP")) *out_val = c->sheet.xp;
     else if (eq_ci(stat_name, "GOLD"))
         *out_val = c->inv.gold <= (uint32_t)INT32_MAX ? (int32_t)c->inv.gold : INT32_MAX;
@@ -367,9 +374,24 @@ static int q_get_actor_pos(void *user, const char *actor, int32_t *x, int32_t *y
     return 1;
 }
 
+static int q_get_actor_str(void *user, const char *actor, const char *prop, char *buf, size_t cap) {
+    const struct rvn_campaign *c = user;
+    if (!c || !prop || !buf || !cap || !is_hero_actor(c, actor) || !eq_ci(prop, "LASTATTACK")) return 0;
+    snprintf(buf, cap, "%s", c->hero.last_attack);
+    return 1;
+}
+
+static int q_get_actor_face(void *user, const char *actor, uint8_t *out_face_256) {
+    const struct rvn_campaign *c = user;
+    if (!c || !out_face_256 || !is_hero_actor(c, actor)) return 0;
+    *out_face_256 = (uint8_t)((((unsigned)c->hero.facing * 32u) - 32u) & 255u);
+    return 1;
+}
+
 static struct rvn_script_query_ctx make_query_ctx(const struct rvn_campaign *c) {
     return (struct rvn_script_query_ctx){.user = (void *)c, .get_item_amount = q_get_item_amount,
-        .get_actor_stat = q_get_actor_stat, .get_actor_pos = q_get_actor_pos};
+        .get_actor_stat = q_get_actor_stat, .get_actor_pos = q_get_actor_pos,
+        .get_actor_str = q_get_actor_str, .get_actor_face = q_get_actor_face};
 }
 
 enum rvn_campaign_err rvn_campaign_audit_content(const struct rvn_campaign *c, struct rvn_campaign_audit *out) {
@@ -453,6 +475,9 @@ static void apply_vm_events(struct rvn_campaign *c) {
                 if (rvn_char_sheet_add_xp(&c->sheet, ev->value) > 0)
                     rvn_char_sheet_apply_to_combatant(&c->sheet, &c->prog_rules,
                                                       &c->combat_rules, &c->hero);
+            } else if (eq_ci(ev->key, "ATTACKLEVEL")) {
+                c->attack_level = ev->value > 0 ? (uint32_t)ev->value : 0u;
+                (void)rvn_script_vm_set_var(&c->vm, "__rvn_attack_level", ev->value > 0 ? ev->value : 0);
             } else if (eq_ci(ev->key, "GOLD")) {
                 int64_t gold = (int64_t)c->inv.gold + ev->value;
                 if (gold < 0) gold = 0;
@@ -526,26 +551,34 @@ void rvn_campaign_sync_always_doc_filtered(struct rvn_campaign *c, int doc_index
         c->always_vms[i].wait_ticks = 0;
         rvn_script_vm_clear_events(&c->always_vms[i]);
     }
-    if (doc_index < 0 || (size_t)doc_index >= c->scripts.doc_count) return;
-    size_t pos = 0;
-    while (c->always_count < RVN_CAMPAIGN_MAX_ALWAYS) {
-        size_t found = 0;
-        const struct rvn_script_trigger *trig = rvn_script_bank_find_trigger_doc(
-            &c->scripts, doc_index, RVN_SCRIPT_TRIG_ALWAYS, NULL, pos, &found);
-        if (!trig) break;
-        if (owner_ok && !owner_ok(owner_user, trig->owner)) {
+    int master_doc = rvn_script_bank_find_doc(&c->scripts, "master");
+    int docs[2] = {doc_index, master_doc};
+    for (size_t d = 0; d < 2; ++d) {
+        if (d == 0 && (docs[0] < 0 || (size_t)docs[0] >= c->scripts.doc_count)) continue;
+        if (d == 1 && (master_doc < 0 || master_doc == doc_index)) break;
+        size_t pos = 0;
+        while (c->always_count < RVN_CAMPAIGN_MAX_ALWAYS) {
+            size_t found = 0;
+            const struct rvn_script_trigger *trig = rvn_script_bank_find_trigger_doc(
+                &c->scripts, docs[d], RVN_SCRIPT_TRIG_ALWAYS, NULL, pos, &found);
+            if (!trig) break;
+            int duplicate = 0;
+            for (size_t i = 0; i < c->always_count; ++i)
+                if (c->always_trig_idx[i] == found) { duplicate = 1; break; }
+            if (duplicate || (owner_ok && !owner_ok(owner_user, trig->owner))) {
+                pos = found + 1u;
+                continue;
+            }
+            struct rvn_script_vm *vm = &c->always_vms[c->always_count];
+            if (!vm->bank)
+                rvn_script_vm_init(vm, &c->scripts);
+            rvn_script_vm_sync_vars(vm, &c->vm);
+            if (rvn_script_vm_start(vm, trig) == RVN_SCRIPT_OK) {
+                c->always_trig_idx[c->always_count] = (uint32_t)found;
+                ++c->always_count;
+            }
             pos = found + 1u;
-            continue;
         }
-        struct rvn_script_vm *vm = &c->always_vms[c->always_count];
-        if (!vm->bank)
-            rvn_script_vm_init(vm, &c->scripts);
-        rvn_script_vm_sync_vars(vm, &c->vm);
-        if (rvn_script_vm_start(vm, trig) == RVN_SCRIPT_OK) {
-            c->always_trig_idx[c->always_count] = (uint32_t)found;
-            ++c->always_count;
-        }
-        pos = found + 1u;
     }
 }
 
@@ -599,6 +632,11 @@ enum rvn_campaign_err rvn_campaign_record_checkpoint(struct rvn_campaign *c, con
     return RVN_CAMPAIGN_OK;
 }
 
+static const char *const hero_timer_vars[] = {
+    "__rvn_hero_invis", "__rvn_hero_shield", "__rvn_hero_light",
+    "__rvn_hero_paralyze", "__rvn_hero_iced"
+};
+
 enum rvn_campaign_err rvn_campaign_to_snapshot(const struct rvn_campaign *c,
                                                struct rvn_persist_snapshot *out) {
     if (!c || !out) return RVN_CAMPAIGN_ERR_ARG;
@@ -649,6 +687,28 @@ enum rvn_campaign_err rvn_campaign_to_snapshot(const struct rvn_campaign *c,
         if (err == RVN_PERSIST_ERR_LIMIT) return RVN_CAMPAIGN_ERR_LIMIT;
         return RVN_CAMPAIGN_ERR_DATA;
     }
+    const uint16_t timers[] = {c->hero.invis_ticks, c->hero.shield_ticks,
+        c->hero.light_ticks, c->hero.paralyze_ticks, c->hero.iced_ticks};
+    for (size_t i = 0; i < sizeof timers / sizeof timers[0]; ++i) {
+        if (!timers[i]) continue;
+        err = rvn_persist_snapshot_set_var(&tmp, hero_timer_vars[i], (int32_t)timers[i]);
+        if (err != RVN_PERSIST_OK) {
+            rvn_persist_snapshot_free(&tmp);
+            if (err == RVN_PERSIST_ERR_OOM) return RVN_CAMPAIGN_ERR_OOM;
+            if (err == RVN_PERSIST_ERR_LIMIT) return RVN_CAMPAIGN_ERR_LIMIT;
+            return RVN_CAMPAIGN_ERR_DATA;
+        }
+    }
+    if (c->attack_level > 0u) {
+        int32_t clamped = c->attack_level <= (uint32_t)INT32_MAX ? (int32_t)c->attack_level : INT32_MAX;
+        err = rvn_persist_snapshot_set_var(&tmp, "__rvn_attack_level", clamped);
+        if (err != RVN_PERSIST_OK) {
+            rvn_persist_snapshot_free(&tmp);
+            if (err == RVN_PERSIST_ERR_OOM) return RVN_CAMPAIGN_ERR_OOM;
+            if (err == RVN_PERSIST_ERR_LIMIT) return RVN_CAMPAIGN_ERR_LIMIT;
+            return RVN_CAMPAIGN_ERR_DATA;
+        }
+    }
     rvn_persist_snapshot_free(out);
     *out = tmp;
     return RVN_CAMPAIGN_OK;
@@ -690,6 +750,24 @@ enum rvn_campaign_err rvn_campaign_from_snapshot(struct rvn_campaign *c,
         if (err == RVN_PERSIST_ERR_LIMIT) return RVN_CAMPAIGN_ERR_LIMIT;
         return RVN_CAMPAIGN_ERR_DATA;
     }
+    uint16_t timers[sizeof hero_timer_vars / sizeof hero_timer_vars[0]] = {0};
+    size_t kept = 0;
+    for (size_t i = 0; i < c->vm.var_count; ++i) {
+        size_t j = 0;
+        while (j < sizeof timers / sizeof timers[0] &&
+               strcmp(c->vm.vars[i].name, hero_timer_vars[j]) != 0) ++j;
+        if (j < sizeof timers / sizeof timers[0]) {
+            int32_t value = c->vm.vars[i].value;
+            timers[j] = value <= 0 ? 0u : value > UINT16_MAX ? UINT16_MAX : (uint16_t)value;
+        } else {
+            c->vm.vars[kept++] = c->vm.vars[i];
+        }
+    }
+    c->vm.var_count = kept;
+    c->attack_level = 0u;
+    int32_t atk_lvl = 0;
+    if (rvn_script_vm_get_var(&c->vm, "__rvn_attack_level", &atk_lvl) && atk_lvl > 0)
+        c->attack_level = (uint32_t)atk_lvl;
     c->vm.state = RVN_SCRIPT_VM_IDLE; c->vm.last_err = RVN_SCRIPT_OK;
     c->vm.active_doc = 0; c->vm.active_root = 0; c->vm.wait_ticks = 0;
     c->vm.fade_alpha = 0; c->vm.fade_target = 0; c->vm.control_enabled = 1;
@@ -706,7 +784,12 @@ enum rvn_campaign_err rvn_campaign_from_snapshot(struct rvn_campaign *c,
         rvn_script_vm_clear_events(&c->always_vms[i]);
     }
 
+    rvn_inv_clear_applied(&c->inv, &c->hero);
     c->inv = next_inv;
+    rvn_inv_sync_equipment(&c->inv, &c->items, &c->hero);
+    c->hero.invis_ticks = timers[0]; c->hero.shield_ticks = timers[1];
+    c->hero.light_ticks = timers[2]; c->hero.paralyze_ticks = timers[3];
+    c->hero.iced_ticks = timers[4]; c->hero.hold_block = 0u;
     c->rng.state = snap->rng_seed; c->sim_tick = snap->sim_tick;
     copy_str(c->module_name, sizeof c->module_name, snap->module_name);
     copy_str(c->hero.name, sizeof c->hero.name, snap->hero_name);

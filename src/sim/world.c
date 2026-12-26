@@ -121,6 +121,27 @@ static enum rvn_world_err append_entities(
     entity.y = (int32_t)read_u32(fields + 8);
     entity.z = (int32_t)read_u32(fields + 12);
     const uint32_t tail_off = off + 1u + (uint32_t)nlen + 16u;
+    uint32_t cur = tail_off;
+    if (sector->version < 6u || (entity.flags & RVN_OF_IMMOBILE) == 0u)
+      cur += 12u;
+    const uint32_t state_size = sector->version >= 9u ? 2u : 1u;
+    if (cur <= rec->body_len && state_size <= rec->body_len - cur) {
+      entity.initial_state = body[cur];
+      if (state_size == 2u)
+        entity.initial_state |= (uint16_t)body[cur + 1u] << 8;
+      cur += state_size;
+      if (sector->version >= 6u && (entity.flags & 0x00080000u) != 0u)
+        cur += state_size;
+      if (sector->version < 5u)
+        cur += 1u;
+      if (sector->version >= 3u && cur + 15u <= rec->body_len) {
+        entity.face = body[cur + 10u];
+        entity.has_face_state = 1u;
+      } else if (sector->version < 3u && cur + 12u <= rec->body_len) {
+        entity.face = body[cur];
+        entity.has_face_state = 1u;
+      }
+    }
     if (((rec->tag >> 16) & 0xffu) == 0x09u &&
         (entity.flags & 0x00000100u) != 0u &&
         rec->body_len >= tail_off + 42u) {

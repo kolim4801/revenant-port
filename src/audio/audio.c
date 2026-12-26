@@ -8,6 +8,7 @@
 #include <SDL.h>
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -365,6 +366,189 @@ uint32_t rvn_audio_stream_read(struct rvn_audio_stream *s, int16_t *out_stereo, 
   return done;
 }
 
+enum { MOVIE_BUF_MAX_FRAMES = 262144u };
+
+struct rvn_audio_movie_buf {
+  size_t capacity, read_pos, queued;
+  uint32_t src_rate, frac_pos;
+  int16_t prev_l, prev_r;
+  int16_t *samples;
+};
+
+struct rvn_audio_movie_buf *rvn_audio_movie_buf_create(uint32_t capacity_frames)
+{
+  if (capacity_frames < 1024u) capacity_frames = 1024u;
+  if (capacity_frames > MOVIE_BUF_MAX_FRAMES) capacity_frames = MOVIE_BUF_MAX_FRAMES;
+  struct rvn_audio_movie_buf *b = malloc(sizeof *b);
+  if (!b) return NULL;
+  int16_t *samples = malloc((size_t)capacity_frames * 2u * sizeof *samples);
+  if (!samples) {
+    free(b);
+    return NULL;
+  }
+  *b = (struct rvn_audio_movie_buf){.capacity = capacity_frames, .samples = samples};
+  return b;
+}
+
+void rvn_audio_movie_buf_destroy(struct rvn_audio_movie_buf **b)
+{
+  if (!b || !*b) return;
+  free((*b)->samples);
+  free(*b);
+  *b = NULL;
+}
+
+void rvn_audio_movie_buf_clear(struct rvn_audio_movie_buf *b)
+{
+  if (b) *b = (struct rvn_audio_movie_buf){.capacity = b->capacity, .samples = b->samples};
+}
+
+size_t rvn_audio_movie_buf_queued(const struct rvn_audio_movie_buf *b)
+{
+  return b ? b->queued : 0;
+}
+
+static int16_t movie_sample(const uint8_t *pcm, uint8_t bits)
+{
+  if (bits == 8u) return (int16_t)(((int32_t)pcm[0] - 128) * 256);
+  int32_t sample = (int32_t)pcm[0] + (int32_t)pcm[1] * 256;
+  return (int16_t)(sample > INT16_MAX ? sample - 65536 : sample);
+}
+
+static int movie_buf_write(struct rvn_audio_movie_buf *b, int16_t l, int16_t r)
+{
+  if (b->queued == b->capacity) {
+    if (b->capacity == MOVIE_BUF_MAX_FRAMES) return -1;
+    size_t new_capacity = b->capacity * 2u;
+    if (new_capacity > MOVIE_BUF_MAX_FRAMES) new_capacity = MOVIE_BUF_MAX_FRAMES;
+    int16_t *samples = malloc(new_capacity * 2u * sizeof *samples);
+    if (!samples) return -1;
+    size_t first = b->capacity - b->read_pos;
+    memcpy(samples, b->samples + b->read_pos * 2u, first * 2u * sizeof *samples);
+    memcpy(samples + first * 2u, b->samples, (b->queued - first) * 2u * sizeof *samples);
+    free(b->samples);
+    b->samples = samples;
+    b->capacity = new_capacity;
+    b->read_pos = 0;
+  }
+  size_t pos = b->read_pos + b->queued;
+  if (pos >= b->capacity) pos -= b->capacity;
+  b->samples[pos * 2u] = l;
+  b->samples[pos * 2u + 1u] = r;
+  ++b->queued;
+  return 0;
+}
+
+int rvn_audio_movie_buf_push(struct rvn_audio_movie_buf *b, const uint8_t *pcm, size_t len,
+                            uint32_t src_rate, uint8_t channels, uint8_t bits)
+{
+  if (!b || !pcm || (channels != 1u && channels != 2u) ||
+      (bits != 8u && bits != 16u) || src_rate < 4000u || src_rate > 96000u) return -1;
+
+  const uint32_t unit = 65536u;
+  uint32_t step = (uint32_t)(((uint64_t)src_rate * unit) / RVN_AUDIO_RATE);
+  size_t sample_bytes = bits / 8u;
+  size_t frame_bytes = channels * sample_bytes;
+  size_t src_frames = len / frame_bytes;
+  /* Advance the resampler even if the remaining output cannot be queued. */
+  int failed = 0;
+  for (size_t frame = 0; frame < src_frames; ++frame, pcm += frame_bytes) {
+    int16_t l = movie_sample(pcm, bits);
+    int16_t r = channels == 1u ? l : movie_sample(pcm + sample_bytes, bits);
+    if (b->src_rate != src_rate) {
+      /* Start a new interpolation interval on the first frame or a rate change. */
+      b->src_rate = src_rate;
+      b->frac_pos = step;
+      if (!failed) failed = movie_buf_write(b, l, r);
+    } else {
+      /* Positions are relative to the previous input frame, even across pushes. */
+      while (b->frac_pos <= unit) {
+        if (!failed) {
+          int64_t f = b->frac_pos, prev = unit - f;
+          failed = movie_buf_write(b, (int16_t)((b->prev_l * prev + l * f) / unit),
+                                        (int16_t)((b->prev_r * prev + r * f) / unit));
+        }
+        b->frac_pos += step;
+      }
+      b->frac_pos -= unit;
+    }
+    b->prev_l = l;
+    b->prev_r = r;
+  }
+  return failed;
+}
+
+static void movie_buf_pop(struct rvn_audio_movie_buf *b, int16_t *out, size_t frames)
+{
+  size_t count = frames < b->queued ? frames : b->queued;
+  size_t first = b->capacity - b->read_pos;
+  if (first > count) first = count;
+  size_t second = count - first;
+  memcpy(out, b->samples + b->read_pos * 2u, first * 2u * sizeof *out);
+  memcpy(out + first * 2u, b->samples, second * 2u * sizeof *out);
+  memset(out + count * 2u, 0, (frames - count) * 2u * sizeof *out);
+  b->read_pos += count;
+  if (b->read_pos >= b->capacity) b->read_pos -= b->capacity;
+  b->queued -= count;
+}
+
+void rvn_audio_compute_spatial(int32_t dx, int32_t dy, int32_t max_dist, uint8_t base_gain,
+                               uint8_t *out_gain, int8_t *out_pan)
+{
+  if (max_dist <= 0) {
+    if (out_gain) *out_gain = base_gain;
+    if (out_pan) *out_pan = 0;
+    return;
+  }
+  if (out_gain) {
+    /* Each square fits int64_t. Their sum may reach 2^63. */
+    uint64_t dist_sq = (uint64_t)((int64_t)dx * dx) + (uint64_t)((int64_t)dy * dy);
+    uint64_t max_sq = (uint64_t)((int64_t)max_dist * max_dist);
+    double gain = dist_sq >= max_sq ? 0.0 :
+      base_gain * (max_dist - sqrt((double)dist_sq)) / max_dist;
+    *out_gain = gain > 255.0 ? 255u : (uint8_t)gain;
+  }
+  if (out_pan) {
+    int64_t pan = (int64_t)dx * 100 / max_dist;
+    *out_pan = (int8_t)(pan < -100 ? -100 : pan > 100 ? 100 : pan);
+  }
+}
+
+void rvn_audio_eax_reverb_params(int32_t eax_env, uint8_t *out_wet, uint8_t *out_decay)
+{
+  static const uint8_t params[][2] = {
+    {26, 42}, /* Generic */
+    {14, 28}, /* PaddedCell */
+    {22, 38}, /* Room */
+    {28, 44}, /* Bathroom */
+    {18, 30}, /* LivingRoom */
+    {34, 50}, /* StoneRoom */
+    {36, 54}, /* Auditorium */
+    {40, 56}, /* ConcertHall */
+    {50, 64}, /* Cave */
+    {42, 56}, /* Arena */
+    {42, 58}, /* Hangar */
+    {16, 32}, /* CarpetedHallway */
+    {28, 46}, /* Hallway */
+    {34, 52}, /* StoneCorridor */
+    { 8, 25}, /* Alley */
+    { 0,  0}, /* Forest */
+    { 0,  0}, /* City */
+    { 8, 25}, /* Mountains */
+    { 8, 25}, /* Quarry */
+    { 0,  0}, /* Plain */
+    { 8, 25}, /* ParkingLot */
+    {48, 62}, /* SewerPipe */
+    {46, 58}, /* Underwater */
+    {50, 64}, /* Drugged */
+    {54, 68}, /* Dizzy */
+    {58, 72}, /* Psychotic */
+  };
+  int valid = eax_env >= 0 && (size_t)eax_env < sizeof params / sizeof params[0];
+  if (out_wet) *out_wet = valid ? params[eax_env][0] : 0;
+  if (out_decay) *out_decay = valid ? params[eax_env][1] : 0;
+}
+
 void rvn_audio_mixer_init(struct rvn_audio_mixer *m)
 {
   if (m) *m = (struct rvn_audio_mixer){.master_vol = 80, .sfx_vol = 100,
@@ -409,12 +593,122 @@ void rvn_audio_mixer_stop(struct rvn_audio_mixer *m, uint32_t id)
 
 void rvn_audio_mixer_stop_all(struct rvn_audio_mixer *m)
 {
-  if (m) memset(m->voices, 0, sizeof m->voices);
+  if (!m) return;
+  memset(m->voices, 0, sizeof m->voices);
+  memset(m->rev_l, 0, sizeof m->rev_l);
+  memset(m->rev_r, 0, sizeof m->rev_r);
+  m->rev_pos = 0u;
+  m->rev_tail_frames = 0u;
 }
 
 void rvn_audio_mixer_set_music(struct rvn_audio_mixer *m, struct rvn_audio_stream *music)
 {
-  if (m) m->music = music;
+  if (!m) return;
+  m->music = music;
+  m->music_fade_from = NULL;
+  m->music_fade_pos = 0u;
+  m->music_fade_len = 0u;
+}
+
+void rvn_audio_mixer_set_movie_buf(struct rvn_audio_mixer *m, struct rvn_audio_movie_buf *b)
+{
+  if (m) m->movie_pcm = b;
+}
+
+void rvn_audio_mixer_set_reverb(struct rvn_audio_mixer *m, uint8_t wet_pct, uint8_t decay_pct)
+{
+  if (!m) return;
+  if (wet_pct == 0u || (m->reverb_wet == 0u && wet_pct > 0u)) {
+    memset(m->rev_l, 0, sizeof m->rev_l);
+    memset(m->rev_r, 0, sizeof m->rev_r);
+    m->rev_pos = 0u;
+    m->rev_tail_frames = 0u;
+  }
+  m->reverb_wet = wet_pct > 100u ? 100u : wet_pct;
+  m->reverb_decay = decay_pct > 85u ? 85u : decay_pct;
+}
+
+void rvn_audio_mixer_crossfade_music(struct rvn_audio_mixer *m,
+                                    struct rvn_audio_stream *next_music, uint32_t fade_frames)
+{
+  if (!m) return;
+  if (fade_frames == 0u || !m->music || m->music == next_music) {
+    rvn_audio_mixer_set_music(m, next_music);
+    return;
+  }
+  m->music_fade_from = m->music;
+  m->music = next_music;
+  m->music_fade_pos = 0u;
+  m->music_fade_len = fade_frames;
+}
+
+int rvn_audio_mixer_music_fading(const struct rvn_audio_mixer *m)
+{
+  return m && m->music_fade_from != NULL && m->music_fade_pos < m->music_fade_len;
+}
+
+static int16_t clamp_sample(int32_t sample)
+{
+  return (int16_t)(sample < INT16_MIN ? INT16_MIN : sample > INT16_MAX ? INT16_MAX : sample);
+}
+
+static int32_t clamp_i32(int64_t v)
+{
+  return (int32_t)(v < INT32_MIN ? INT32_MIN : v > INT32_MAX ? INT32_MAX : v);
+}
+
+static int16_t soft_limit_sample(int32_t s)
+{
+  const int32_t knee = 28000;
+  if (s > knee) s = knee + (s - knee) / 4;
+  else if (s < -knee) s = -knee + (s + knee) / 4;
+  return clamp_sample(s);
+}
+
+static void mixer_reverb(struct rvn_audio_mixer *m, int32_t *acc, size_t frames)
+{
+  const uint16_t tail_check_interval = 2048u;
+  const size_t samples = frames * 2u;
+  size_t i = 0;
+  while (i < samples && acc[i] == 0)
+    ++i;
+  if (i < samples) {
+    m->rev_tail_frames = tail_check_interval;
+  } else if (m->rev_tail_frames == 0u) {
+    m->rev_pos = (uint16_t)((m->rev_pos + frames) & 1023u);
+    return;
+  } else {
+    m->rev_tail_frames = frames < m->rev_tail_frames ?
+                        (uint16_t)(m->rev_tail_frames - frames) : 0u;
+  }
+
+  uint32_t pos = m->rev_pos;
+  int32_t wet = m->reverb_wet, decay = m->reverb_decay;
+  for (size_t f = 0; f < frames; ++f) {
+    int32_t l = acc[f * 2u];
+    int32_t r = acc[f * 2u + 1u];
+    int32_t tap_l = ((int32_t)m->rev_l[(pos + 1024u - 997u) & 1023u] +
+                    m->rev_l[(pos + 1024u - 673u) & 1023u]) / 2;
+    int32_t tap_r = ((int32_t)m->rev_r[(pos + 1024u - 1013u) & 1023u] +
+                    m->rev_r[(pos + 1024u - 701u) & 1023u]) / 2;
+    m->rev_l[pos] = soft_limit_sample(clamp_i32((int64_t)l + (int64_t)tap_l * decay / 100));
+    m->rev_r[pos] = soft_limit_sample(clamp_i32((int64_t)r + (int64_t)tap_r * decay / 100));
+    int64_t mix_l = ((int64_t)l * (100 - wet) + (int64_t)tap_l * wet) / 100;
+    int64_t mix_r = ((int64_t)r * (100 - wet) + (int64_t)tap_r * wet) / 100;
+    acc[f * 2u] = clamp_i32(mix_l);
+    acc[f * 2u + 1u] = clamp_i32(mix_r);
+    pos = (pos + 1u) & 1023u;
+  }
+  m->rev_pos = (uint16_t)pos;
+  /* Feedback can outlast the check interval. Skip only with empty delay lines. */
+  if (m->rev_tail_frames == 0u) {
+    for (size_t k = 0; k < sizeof m->rev_l / sizeof m->rev_l[0]; ++k) {
+      if (m->rev_l[k] != 0 || m->rev_r[k] != 0) {
+        m->rev_tail_frames = tail_check_interval;
+        break;
+      }
+    }
+  }
 }
 
 void rvn_audio_mixer_render(struct rvn_audio_mixer *m, int16_t *out_stereo, uint32_t frames)
@@ -430,7 +724,35 @@ void rvn_audio_mixer_render(struct rvn_audio_mixer *m, int16_t *out_stereo, uint
     uint32_t count = frames - done > 256u ? 256u : frames - done;
     int32_t acc[512] = {0};
     int16_t mus[512];
-    if (m->music) {
+    if (rvn_audio_mixer_music_fading(m)) {
+      int16_t old_mus[512];
+      rvn_audio_stream_read(m->music_fade_from, old_mus, count);
+      if (m->music) rvn_audio_stream_read(m->music, mus, count);
+      else memset(mus, 0, (size_t)count * 2u * sizeof *mus);
+      for (size_t f = 0; f < count; ++f) {
+        if (m->music_fade_pos < m->music_fade_len) {
+          uint32_t w_new = (uint32_t)(((uint64_t)m->music_fade_pos * 1024u) / m->music_fade_len);
+          if (w_new > 1024u) w_new = 1024u;
+          uint32_t w_old = 1024u - w_new;
+          for (size_t ch = 0; ch < 2u; ++ch) {
+            size_t k = f * 2u + ch;
+            int32_t s = (int32_t)(((int64_t)old_mus[k] * w_old + (int64_t)mus[k] * w_new) >> 10);
+            acc[k] = (s * mv * musv) / 10000;
+          }
+          ++m->music_fade_pos;
+        } else {
+          for (size_t ch = 0; ch < 2u; ++ch) {
+            size_t k = f * 2u + ch;
+            acc[k] = ((int32_t)mus[k] * mv * musv) / 10000;
+          }
+        }
+      }
+      if (m->music_fade_pos >= m->music_fade_len) {
+        m->music_fade_from = NULL;
+        m->music_fade_pos = 0u;
+        m->music_fade_len = 0u;
+      }
+    } else if (m->music) {
       rvn_audio_stream_read(m->music, mus, count);
       for (size_t k = 0; k < (size_t)count * 2u; ++k)
         acc[k] = ((int32_t)mus[k] * mv * musv) / 10000;
@@ -455,11 +777,14 @@ void rvn_audio_mixer_render(struct rvn_audio_mixer *m, int16_t *out_stereo, uint
         }
       }
     }
-    for (size_t k = 0; k < (size_t)count * 2u; ++k) {
-      int32_t sample = acc[k];
-      out_stereo[(size_t)done * 2u + k] =
-        (int16_t)(sample < INT16_MIN ? INT16_MIN : sample > INT16_MAX ? INT16_MAX : sample);
+    if (m->reverb_wet > 0) mixer_reverb(m, acc, count);
+    if (m->movie_pcm) {
+      movie_buf_pop(m->movie_pcm, mus, count);
+      for (size_t k = 0; k < (size_t)count * 2u; ++k)
+        acc[k] += ((int32_t)mus[k] * mv) / 100;
     }
+    for (size_t k = 0; k < (size_t)count * 2u; ++k)
+      out_stereo[(size_t)done * 2u + k] = mv == 0 ? 0 : soft_limit_sample(acc[k]);
     done += count;
   }
   m->frames_rendered += frames;

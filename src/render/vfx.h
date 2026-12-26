@@ -44,6 +44,9 @@ void rvn_vfx_clear(struct rvn_vfx_system *sys);
 /* Return non-zero if model is cached or available in VFS. */
 int rvn_vfx_has_model(struct rvn_vfx_system *sys, const char *path);
 
+/* Preload and cache a VFX model and its textures without spawning an instance. */
+int rvn_vfx_prewarm(struct rvn_vfx_system *sys, const char *path);
+
 /* Spawn a new VFX instance using spawn parameters. Returns 0 on success, -1 on error. */
 int rvn_vfx_spawn(struct rvn_vfx_system *sys, const struct rvn_vfx_spawn_params *params);
 

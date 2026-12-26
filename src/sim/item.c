@@ -2,6 +2,7 @@
 #include "sim/item.h"
 #include "fmt/def.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -553,6 +554,7 @@ void rvn_inv_hash(const struct rvn_inventory *inv, struct rvn_hash *h)
     rvn_hash_u32(h, (uint32_t)inv->applied_weapon_damage);
     rvn_hash_u32(h, (uint32_t)inv->applied_weapon_damage_mod);
     rvn_hash_u32(h, (uint32_t)inv->applied_weapon_poison);
+    rvn_hash_u32(h, (uint32_t)inv->applied_stealth);
 }
 
 uint64_t rvn_inv_digest(const struct rvn_inventory *inv)
@@ -579,10 +581,26 @@ static bool is_equippable_class(enum rvn_item_class c)
            c == RVN_ITEM_RANGEDWEAPON;
 }
 
+static bool name_contains_ci(const char *s, const char *needle)
+{
+    for (; *s; ++s) {
+        const char *name = s, *part = needle;
+        while (*name && *part &&
+               tolower((unsigned char)*name) == tolower((unsigned char)*part)) {
+            ++name;
+            ++part;
+        }
+        if (!*part)
+            return true;
+    }
+    return !*needle;
+}
+
 static uint16_t item_weapon_mask(const struct rvn_item_def *def)
 {
     if (def->item_class == RVN_ITEM_RANGEDWEAPON)
-        return RVN_WM_BOW;
+        return (name_contains_ci(def->name, "crossbow") || def->weapon_type == 7)
+                   ? RVN_WM_CROSSBOW : RVN_WM_BOW;
     if (def->item_class == RVN_ITEM_WEAPON)
         return (def->weapon_type >= 0 && def->weapon_type < 8)
                    ? (uint16_t)(1u << def->weapon_type)
@@ -602,7 +620,18 @@ static void sync_gear_stat(int32_t *comb_stat, int32_t *applied,
     *applied = (int32_t)clamp_i64_i32(next - base, INT32_MIN, INT32_MAX);
 }
 
-static void recompute_combat_gear(struct rvn_inventory *inv,
+void rvn_inv_clear_applied(struct rvn_inventory *inv, struct rvn_combatant *comb)
+{
+    if (!inv || !comb) return;
+    sync_gear_stat(&comb->armor_prot, &inv->applied_armor_prot, 0, 0, INT32_MAX);
+    sync_gear_stat(&comb->stealth_bonus, &inv->applied_stealth, 0, INT32_MIN, INT32_MAX);
+    sync_gear_stat(&comb->poison_resist, &inv->applied_poison_resist, 0, 0, INT32_MAX);
+    sync_gear_stat(&comb->weapon_damage, &inv->applied_weapon_damage, 0, 0, INT32_MAX);
+    sync_gear_stat(&comb->weapon_damage_mod, &inv->applied_weapon_damage_mod, 0, INT32_MIN, INT32_MAX);
+    sync_gear_stat(&comb->weapon_poison, &inv->applied_weapon_poison, 0, 0, INT32_MAX);
+}
+
+void rvn_inv_sync_equipment(struct rvn_inventory *inv,
                                   const struct rvn_item_catalog *cat,
                                   struct rvn_combatant *comb)
 {
@@ -610,6 +639,7 @@ static void recompute_combat_gear(struct rvn_inventory *inv,
         return;
 
     int64_t prot_sum = 0;
+    int64_t stealth_sum = 0;
     int64_t resist_poison_sum = 0;
     int64_t weapon_dmg_sum = 0;
     int64_t weapon_dmod_sum = 0;
@@ -623,6 +653,7 @@ static void recompute_combat_gear(struct rvn_inventory *inv,
         if (!def)
             continue;
         if (def->item_class == RVN_ITEM_ARMOR) {
+            stealth_sum += def->stealth;
             if (def->protection > 0)
                 prot_sum += def->protection;
             if (def->resist_poison > 0)
@@ -640,6 +671,8 @@ static void recompute_combat_gear(struct rvn_inventory *inv,
     }
     sync_gear_stat(&comb->armor_prot, &inv->applied_armor_prot,
                    prot_sum, 0, INT32_MAX);
+    sync_gear_stat(&comb->stealth_bonus, &inv->applied_stealth,
+                   stealth_sum, INT32_MIN, INT32_MAX);
     sync_gear_stat(&comb->poison_resist, &inv->applied_poison_resist,
                    resist_poison_sum, 0, INT32_MAX);
     sync_gear_stat(&comb->weapon_damage, &inv->applied_weapon_damage,
@@ -683,7 +716,7 @@ int rvn_inv_equip(struct rvn_inventory *inv, const struct rvn_item_catalog *cat,
     tmp.equipped_valid[slot] = true;
     tmp.equipped[slot] = (struct rvn_item_stack){type_id, 1};
     *inv = tmp;
-    recompute_combat_gear(inv, cat, comb);
+    rvn_inv_sync_equipment(inv, cat, comb);
     return 0;
 }
 
@@ -703,7 +736,7 @@ int rvn_inv_unequip(struct rvn_inventory *inv, const struct rvn_item_catalog *ca
     tmp.equipped_valid[eq_slot] = false;
     tmp.equipped[eq_slot] = (struct rvn_item_stack){0};
     *inv = tmp;
-    recompute_combat_gear(inv, cat, comb);
+    rvn_inv_sync_equipment(inv, cat, comb);
     return 0;
 }
 

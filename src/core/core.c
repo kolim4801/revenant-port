@@ -3,9 +3,10 @@
  * the determinism primitives — FNV-1a/64 state hashing and the seeded
  * splitmix64 sim RNG (L0-5, D-010). Checked math, stable IDs and
  * serialization arrive with their slices (MASTER-PLAN §6). */
-#define _POSIX_C_SOURCE 199309L /* clock_gettime for log timestamps */
+#define _POSIX_C_SOURCE 200809L
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -13,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "core/core.h"
 
@@ -343,6 +346,102 @@ int rvn_settings_load(const char *path, struct rvn_settings *out, char *err,
   }
   fclose(f);
   return 0;
+}
+
+static int valid_ini_name(const char *s)
+{
+  if (!s || !*s) return 0;
+  size_t len = strlen(s);
+  if (len > RVN_SETTINGS_MAX_NAME || s[0] == ' ' || s[0] == '\t' ||
+      s[len - 1] == ' ' || s[len - 1] == '\t') return 0;
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x20 || c == 0x7f || c == '[' || c == ']' || c == '=' ||
+        c == ';' || c == '#') return 0;
+  }
+  return 1;
+}
+
+static int valid_ini_value(const char *s)
+{
+  if (!s) return 0;
+  size_t len = strlen(s);
+  if (len > RVN_SETTINGS_MAX_VALUE) return 0;
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if ((c < 0x20 && c != '\t') || c == 0x7f || c == '"') return 0;
+  }
+  return 1;
+}
+
+static int value_needs_quotes(const char *s)
+{
+  size_t len = strlen(s);
+  return (len && (s[0] == ' ' || s[0] == '\t' || s[len - 1] == ' ' ||
+                  s[len - 1] == '\t')) || strchr(s, ';') || strchr(s, '#');
+}
+
+int rvn_settings_set(struct rvn_settings *s, const char *section, const char *key,
+                     const char *value)
+{
+  uint32_t i;
+  if (!s || !valid_ini_name(section) || !valid_ini_name(key) ||
+      !valid_ini_value(value) || s->count > RVN_SETTINGS_MAX_ENTRIES)
+    return -1;
+  for (i = 0; i < s->count; ++i)
+    if (rvn_str_caseeq(s->e[i].section, section) && rvn_str_caseeq(s->e[i].key, key))
+      break;
+  if (i == s->count) {
+    if (s->count == RVN_SETTINGS_MAX_ENTRIES) return -1;
+    strcpy(s->e[i].section, section);
+    strcpy(s->e[i].key, key);
+    ++s->count;
+  }
+  memmove(s->e[i].value, value, strlen(value) + 1);
+  return 0;
+}
+
+int rvn_settings_save(const char *path, const struct rvn_settings *s)
+{
+  if (!path || !*path || !s || s->count > RVN_SETTINGS_MAX_ENTRIES) return -1;
+  for (uint32_t i = 0; i < s->count; ++i) {
+    const struct rvn_settings_entry *e = &s->e[i];
+    if (!memchr(e->section, 0, sizeof e->section) ||
+        !memchr(e->key, 0, sizeof e->key) ||
+        !memchr(e->value, 0, sizeof e->value) ||
+        !valid_ini_name(e->section) || !valid_ini_name(e->key) ||
+        !valid_ini_value(e->value)) return -1;
+  }
+  size_t len = strlen(path);
+  if (len > SIZE_MAX - 8) return -1;
+  char *tmp = malloc(len + 8);
+  if (!tmp) return -1;
+  memcpy(tmp, path, len);
+  memcpy(tmp + len, ".XXXXXX", 8);
+  int fd = mkstemp(tmp);
+  if (fd < 0) { free(tmp); return -1; }
+  FILE *f = fdopen(fd, "w");
+  if (!f) { close(fd); unlink(tmp); free(tmp); return -1; }
+  int ok = 1;
+  for (uint32_t i = 0; ok && i < s->count; ++i) {
+    uint32_t j;
+    for (j = 0; j < i; ++j)
+      if (rvn_str_caseeq(s->e[i].section, s->e[j].section)) break;
+    if (j != i) continue;
+    if (fprintf(f, "%s[%s]\n", i ? "\n" : "", s->e[i].section) < 0) { ok = 0; break; }
+    for (j = i; ok && j < s->count; ++j) {
+      if (rvn_str_caseeq(s->e[i].section, s->e[j].section)) {
+        const char *val = s->e[j].value;
+        if (fprintf(f, value_needs_quotes(val) ? "%s = \"%s\"\n" : "%s = %s\n",
+                    s->e[j].key, val) < 0) ok = 0;
+      }
+    }
+  }
+  if (fclose(f) != 0) ok = 0;
+  if (ok && rename(tmp, path) != 0) ok = 0;
+  if (!ok) unlink(tmp);
+  free(tmp);
+  return ok ? 0 : -1;
 }
 
 const char *rvn_settings_get(const struct rvn_settings *s, const char *section,

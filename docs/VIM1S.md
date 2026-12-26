@@ -11,9 +11,9 @@ rule 1); assets arrive with L1/OWN.
 |---|---|
 | SoC | Amlogic S905Y4 |
 | CPU | 4× ARM Cortex-A35, aarch64 (little-endian) |
-| GPU | Mali-G31 MP2, **GLES 2/3 only** (Panfrost) — irrelevant for L0 (headless) |
+| GPU | Mali-G31 MP2 Panfrost; GLES2 validated on the live board |
 | RAM | 2 GB-class |
-| display | KMSDRM (no X/Wayland) — L0 smoke runs headless (SDL dummy video) |
+| display | KMSDRM (no X/Wayland), validated with SDL2 2.32.4; set `SDL_VIDEODRIVER=KMSDRM` or leave unset for auto-detection |
 | L0 binary | **fully static aarch64/musl** — no loader/libc/SDL2 deps on the board |
 
 ## Board access (from aio-rs)
@@ -52,10 +52,9 @@ CC=<cross-root>/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc \
 make -j && make install
 ```
 
-The windowed board build (KMSDRM + GLES2 SDL2) is **not needed until the renderer
-goes live (L2+)**; then prefer the native on-device build against the distro SDL2
-(family primary path, isleforge VIM1S.md §3) or extend this profile with
-`--enable-video-kmsdrm --enable-video-opengles2` plus aarch64 libdrm/gbm headers.
+The validated windowed board build uses dynamic glibc and SDL2 with KMSDRM + GLES2.
+It links `libSDL2-2.0.so.0`, `libm.so.6`, and `libc.so.6`; use
+`LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/usr/lib` on the board.
 
 ## Build + cross-ctest (host, qemu-aarch64, VIM1S-class cgroup)
 
@@ -98,3 +97,13 @@ RESULT ticks=3 rate=30 present=sw frames=3 cmds=0
 All four lines are byte-identical on x86_64, qemu-aarch64 and the board → **MATCH**.
 Re-run this after every determinism-relevant change before merging (AGENTS.md rule 6);
 any divergence is a blocking parity bug, not a board quirk.
+
+## Live KMSDRM / Mali-G31 GLES2 verification (2026-12-25)
+
+On the live VIM1S, Mali-G31 GLES2 with full effects reached 63.0–65.5 fps
+(15.3–15.9 ms) in the 8-sprite / 6-light typical workload and 48.1–48.7 fps
+(20.5–20.8 ms) in the 24-sprite / 16-light stress workload, up from
+28.2–28.6 fps. `test_perf_budget` measured `synthetic` frame p95 at 3.35 ms
+and sim p95 at 12 µs. `--replay 300` matched the host and QEMU results:
+`digest=9fc775af78bd9ad9 ctrl=9d8f37fafcb4abad MATCH`. See the
+[L2-11 ARM64 budget measurements](perf/L2-11-arm64-budget.md) for details.

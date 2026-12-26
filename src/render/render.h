@@ -87,6 +87,11 @@ struct rvn_world_view {
   uint16_t gain_cap_x100; /* 0: legacy 1.28 cap/rolloff, otherwise cap / 100 */
   uint16_t sun_gain_x100; /* 0: legacy 1.0 gain, otherwise gain / 100 */
   uint8_t diffuse_floor_pct; /* 0: legacy 22%, otherwise floor / 100 */
+  uint8_t rim_pct;       /* 0 = off; 1..100 actor Fresnel rim lighting */
+  uint8_t ao_pct;        /* 0 = off; 1..100 depth-edge crevice darkening */
+  uint8_t bloom_pct;     /* 0 = off; 1..100 quarter-res emissive bloom */
+  uint8_t fog_enable;    /* 0 = off; 1 = atmospheric depth fog */
+  uint8_t fog_r, fog_g, fog_b, fog_density; /* fog_density: 0..100 */
 };
 
 /* Deterministically stable-sorts world sprites back-to-front by (x + y, z)
@@ -157,6 +162,13 @@ void rvn_frame_apply_display_gamma(struct rvn_frame *fb, uint8_t gamma_x100);
  * machine on success. Returns 0, or -1 on invalid input or allocation failure. */
 int rvn_scene_compose(const struct rvn_scene *s, struct rvn_frame *fb);
 
+/* Compose 3D world G-buffer on CPU (Pass 1 opaque + Pass 2 shadows into fb,
+ * Pass 4 additive/alpha VFX into internal premultiplied scratch), skipping
+ * CPU Pass 3 3D lighting and CPU bloom.
+ * Returns 1 if ready for rvn_present_world_gpu(), 0 if scene composed fully
+ * on CPU into fb (non-3D fallback), or -1 on error. */
+int rvn_scene_compose_gbuf(const struct rvn_scene *s, struct rvn_frame *fb);
+
 /* --- Presentation (L0-3) ---------------------------------------------------
  * Takes composed frames to the platform window. Exactly one accelerated path
  * (GLES2 through SDL2) and one software path (SDL2 software renderer) exist;
@@ -187,10 +199,24 @@ struct rvn_present; /* opaque; owns the live backend + its resources */
 int rvn_present_init(struct rvn_present **out, struct SDL_Window *win,
                      enum rvn_backend want, int vsync, char *err,
                      size_t errsz);
+/* GLES2 postprocessing. Gamma 0 or 100 and vignette 0 are neutral. */
+void rvn_present_set_postfx(struct rvn_present *p, uint8_t gamma_x100,
+                            uint8_t vignette_pct);
 /* Presents fb aspect-preserving and letterboxed into the window (640×480 is
  * the initial logical presentation, ARCHITECTURE.md). Returns 0; -1 when a
  * previously working backend lost its resources (caller may re-init). */
 int rvn_present_frame(struct rvn_present *p, const struct rvn_frame *fb);
+
+/* Returns 1 when presenter has live GLES2 FBO 3D world lighting ready. */
+int rvn_present_has_gpu_world(const struct rvn_present *p);
+
+/* Present the G-buffer composed by rvn_scene_compose_gbuf() via GLES2 GPU
+ * 3D lighting, rim, crevice AO, depth fog, quarter-res GPU bloom, world fade,
+ * optional RGBA8 HUD/UI overlay, vignette, and gamma. Returns 0 or -1. */
+int rvn_present_world_gpu(struct rvn_present *p, const struct rvn_scene *s,
+                          const struct rvn_frame *fb,
+                          const struct rvn_frame *hud_overlay_opt);
+
 void rvn_present_shutdown(struct rvn_present **p);
 /* The backend actually active after the AUTO fallback chain resolved. */
 enum rvn_backend rvn_present_backend(const struct rvn_present *p);

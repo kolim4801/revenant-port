@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "app_runtime.h"
+#include "core/core.h"
+#include "fmt/save.h"
 #include "ui/hud_art.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -77,7 +80,8 @@ struct rvn_app_runtime *rvn_app_runtime_create(const struct rvn_app_live_cfg *cf
         ? cfg->initial_screen : RVN_SCREEN_GAMEPLAY;
     rvn_screen_push(&rt->screen, initial);
     rvn_audio_mixer_init(&rt->audio);
-    rvn_audio_stream_init(&rt->music_stream);
+    rvn_audio_stream_init(&rt->music_streams[0]);
+    rvn_audio_stream_init(&rt->music_streams[1]);
     rt->hud_art = rvn_hud_art_create();
     rt->area_music = calloc(1, sizeof *rt->area_music);
     rt->last_combat_step_tick = UINT64_MAX;
@@ -91,8 +95,10 @@ static int intro_visible(const struct rvn_app_runtime *rt)
            rvn_screen_current(&rt->screen) == RVN_SCREEN_STARTUP;
 }
 
-static void close_movie(struct rvn_app_runtime *rt)
+static void close_movie_video(struct rvn_app_runtime *rt)
 {
+    rt->movie_has_audio = 0u;
+    rt->movie_audio_track = 0u;
     rvn_smk_close(&rt->movie);
     free(rt->movie_rgba);
     rt->movie_rgba = NULL;
@@ -105,16 +111,40 @@ static void close_movie(struct rvn_app_runtime *rt)
     }
 }
 
+static void close_movie_audio(struct rvn_app_runtime *rt)
+{
+    rvn_audio_device_lock(rt->audio_dev);
+    rvn_audio_mixer_set_movie_buf(&rt->audio, NULL);
+    rvn_audio_device_unlock(rt->audio_dev);
+    rvn_audio_movie_buf_destroy(&rt->movie_pcm);
+}
+
+static void close_movie(struct rvn_app_runtime *rt)
+{
+    close_movie_video(rt);
+    close_movie_audio(rt);
+}
+
+static void advance_campaign_gen(struct rvn_app_runtime *rt)
+{
+    if (++rt->campaign_gen == 0u)
+        ++rt->campaign_gen;
+}
+
 static void close_campaign(struct rvn_app_runtime *rt)
 {
     memset(rt->vfx_anchors, 0, sizeof rt->vfx_anchors);
     memset(rt->pending_spells, 0, sizeof rt->pending_spells);
+    rt->pending_player_summon[0] = '\0';
+    rt->pending_player_teleport = 0u;
+    rt->pending_special_mana_cost = 0;
     rt->vfx_anchor_evict = 0u;
     rt->pending_vfx_count = 0u;
     if (rt->campaign) {
         rvn_campaign_free(rt->campaign);
         free(rt->campaign);
         rt->campaign = NULL;
+        advance_campaign_gen(rt);
     }
 }
 
@@ -122,29 +152,48 @@ void rvn_app_runtime_destroy(struct rvn_app_runtime *rt)
 {
     if (!rt)
         return;
+    rvn_app_runtime_stop_speech(rt);
+    rvn_audio_device_close(&rt->audio_dev);
+    rvn_audio_mixer_set_music(&rt->audio, NULL);
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (rt->music_slot_open[i]) {
+            rvn_audio_stream_close(&rt->music_streams[i]);
+            rt->music_slot_open[i] = 0u;
+        }
+    }
+    rt->music_track_no = 0u;
     memset(rt->vfx_anchors, 0, sizeof rt->vfx_anchors);
     memset(rt->pending_spells, 0, sizeof rt->pending_spells);
+    rt->pending_player_summon[0] = '\0';
+    rt->pending_player_teleport = 0u;
+    rt->pending_special_mana_cost = 0;
     rt->vfx_anchor_evict = 0u;
     rt->pending_vfx_count = 0u;
     if (rvn_app_runtime_flush_pending_deaths(rt) != 0)
         fprintf(stderr, "revenantport: unpersisted hardcore death(s) mask=0x%x\n",
                 (unsigned)rt->pending_hc_death_mask);
-    rvn_audio_device_close(&rt->audio_dev);
-    rvn_audio_mixer_set_music(&rt->audio, NULL);
-    if (rt->music_open) {
-        rvn_audio_stream_close(&rt->music_stream);
-        rt->music_open = 0;
-    }
     for (unsigned i = 0; i < RVN_SFX_COUNT; ++i) {
         if (rt->sfx_loaded[i]) {
             rvn_audio_clip_free(&rt->sfx[i]);
             rt->sfx_loaded[i] = 0;
         }
     }
-    for (uint32_t i = 0; i < rt->extra_sfx_count && i < 16u; ++i)
+    for (uint32_t i = 0; i < rt->extra_sfx_count && i < RVN_APP_EXTRA_SFX_CAP; ++i)
         rvn_audio_clip_free(&rt->extra_sfx[i]);
     rt->extra_sfx_count = 0u;
     rt->extra_sfx_evict = 0u;
+    rvn_audio_clip_free(&rt->speech_clip);
+    rvn_vfs_destroy(rt->sfx_dir_vfs);
+    free(rt->sfx_dir_vfs);
+    rt->sfx_dir_vfs = NULL;
+    rvn_vfs_destroy(rt->sfx_rvr_vfs);
+    free(rt->sfx_rvr_vfs);
+    rt->sfx_rvr_vfs = NULL;
+    if (rt->speech_rvm_vfs) {
+        rvn_vfs_destroy(rt->speech_rvm_vfs);
+        free(rt->speech_rvm_vfs);
+        rt->speech_rvm_vfs = NULL;
+    }
     free(rt->area_music);
     rt->area_music = NULL;
     rvn_hud_art_destroy(rt->hud_art);
@@ -175,20 +224,61 @@ static uint64_t smk_frame_us(int32_t frame_rate)
     return us;
 }
 
+static void queue_movie_frame_audio(struct rvn_app_runtime *rt)
+{
+    if (!rt->movie || !rt->movie_pcm || !rt->movie_has_audio)
+        return;
+    struct rvn_smk_audio_info ainfo;
+    if (!rvn_smk_get_audio_info(rt->movie, rt->movie_audio_track, &ainfo))
+        return;
+    size_t alen;
+    const uint8_t *bytes = rvn_smk_audio_bytes(rt->movie, rt->movie_audio_track, &alen);
+    if (!bytes || alen == 0u)
+        return;
+
+    rvn_audio_device_lock(rt->audio_dev);
+    int result = rvn_audio_movie_buf_push(rt->movie_pcm, bytes, alen, ainfo.sample_rate,
+                                         ainfo.channels, ainfo.bits);
+    rvn_audio_device_unlock(rt->audio_dev);
+    if (result != 0) {
+        rvn_log(RVN_LOG_WARN, "audio", "movie audio buffer overflow/OOM");
+        rt->movie_has_audio = 0u;
+    }
+}
+
 static void tick_movie(struct rvn_app_runtime *rt)
 {
-    if (!rt->movie)
+    if (!rt->movie) {
+        if (rt->movie_pcm) {
+            rvn_audio_device_lock(rt->audio_dev);
+            size_t queued = rvn_audio_movie_buf_queued(rt->movie_pcm);
+            rvn_audio_device_unlock(rt->audio_dev);
+            if (!rt->audio_dev || queued == 0u)
+                close_movie_audio(rt);
+        }
         return;
+    }
     uint64_t tick_us = UINT64_C(1000000) /
                        (rt->cfg.tick_rate_hz ? rt->cfg.tick_rate_hz : 30u);
     rt->movie_accum_us += tick_us;
     int advanced = 0;
     while (rt->movie && rt->movie_accum_us >= rt->movie_frame_us) {
         rt->movie_accum_us -= rt->movie_frame_us;
-        if (rvn_smk_next_frame(rt->movie) != RVN_SMK_OK) {
+        int result = rvn_smk_next_frame(rt->movie);
+        if (result != RVN_SMK_OK) {
+            if (result == RVN_SMK_ERR_EOF && rt->audio_dev && rt->movie_pcm) {
+                rvn_audio_device_lock(rt->audio_dev);
+                size_t queued = rvn_audio_movie_buf_queued(rt->movie_pcm);
+                rvn_audio_device_unlock(rt->audio_dev);
+                if (queued > 0u) {
+                    close_movie_video(rt);
+                    return;
+                }
+            }
             close_movie(rt);
             return;
         }
+        queue_movie_frame_audio(rt);
         advanced = 1;
     }
     if (advanced && rt->movie &&
@@ -248,7 +338,7 @@ static int open_movie_file_resolved(struct rvn_app_runtime *rt, const char *path
 {
     if (!path_or_name || !*path_or_name)
         return -1;
-    if (rt->movie)
+    if (rt->movie || rt->movie_pcm)
         close_movie(rt);
     char resolved[PATH_MAX];
     if (!find_movie_path(rt->cfg.data_dir, path_or_name, resolved, sizeof resolved, allow_direct))
@@ -279,6 +369,24 @@ static int open_movie_file_resolved(struct rvn_app_runtime *rt, const char *path
         return -1;
     }
     rt->movie_active_intro = 1;
+    for (uint32_t t = 0; t < 7u; ++t) {
+        struct rvn_smk_audio_info ainfo;
+        if (!rvn_smk_get_audio_info(rt->movie, t, &ainfo) || !ainfo.present ||
+            ainfo.channels < 1u || ainfo.channels > 2u ||
+            (ainfo.bits != 8u && ainfo.bits != 16u) ||
+            !(ainfo.sample_rate >= 4000u && ainfo.sample_rate <= 96000u))
+            continue;
+        rt->movie_pcm = rvn_audio_movie_buf_create(RVN_AUDIO_RATE * 2u);
+        if (rt->movie_pcm) {
+            rvn_audio_device_lock(rt->audio_dev);
+            rvn_audio_mixer_set_movie_buf(&rt->audio, rt->movie_pcm);
+            rvn_audio_device_unlock(rt->audio_dev);
+            rt->movie_audio_track = t;
+            rt->movie_has_audio = 1u;
+            queue_movie_frame_audio(rt);
+        }
+        break;
+    }
     return 0;
 }
 
@@ -317,6 +425,7 @@ static void load_campaign(struct rvn_app_runtime *rt)
             (void)rvn_audio_parse_area_playlists(module, "area.def", rt->area_music);
         rt->campaign = malloc(sizeof *rt->campaign);
         if (rt->campaign) {
+            advance_campaign_gen(rt);
             rvn_campaign_init(rt->campaign, "Ahkuilon", UINT64_C(1));
             if (rvn_campaign_load_vfs(rt->campaign, module, resources,
                                       have_imagery ? imagery : NULL, NULL) != RVN_CAMPAIGN_OK)
@@ -357,10 +466,14 @@ static void load_campaign(struct rvn_app_runtime *rt)
 }
 
 static void init_npc(struct rvn_app_runtime *rt, uint32_t slot, uint32_t placement,
-                     int32_t x, int32_t y, int32_t z, int32_t hp)
+                     int32_t x, int32_t y, int32_t z, int32_t hp,
+                     const struct rvn_char_def *def_opt)
 {
     struct rvn_ai_profile profile;
-    rvn_ai_profile_defaults(&profile);
+    if (def_opt)
+        rvn_ai_profile_from_char_def(def_opt, &profile);
+    else
+        rvn_ai_profile_defaults(&profile);
     rvn_ai_agent_init(&rt->ai_agents[slot], &profile, x, y, z, hp);
     rt->ai_valid[slot] = 1;
     rt->ai_placement_idx[slot] = placement;
@@ -377,10 +490,12 @@ static void track_world_npcs(struct rvn_app_runtime *rt, const struct rvn_world 
                          rt->tracked_npc_count < RVN_APP_MAX_NPCS; ++i) {
         const struct rvn_world_entity *ent = &world->entities[i];
         const struct rvn_catalog_type *type = rvn_catalog_find_type(catalog, ent->type_id);
-        if (!type || (strcmp(type->class_name, "CHARACTER") != 0 &&
-                      !rvn_char_catalog_find(chars, type->name)))
+        if (!type)
             continue;
-        init_npc(rt, rt->tracked_npc_count++, i, ent->x, ent->y, ent->z, 100);
+        const struct rvn_char_def *def = chars ? rvn_char_catalog_find(chars, type->name) : NULL;
+        if (strcmp(type->class_name, "CHARACTER") != 0 && !def)
+            continue;
+        init_npc(rt, rt->tracked_npc_count++, i, ent->x, ent->y, ent->z, 100, def);
     }
 }
 
@@ -544,6 +659,9 @@ static void disable_endless(struct rvn_app_runtime *rt)
     memset(rt->seat_mastery_bonus, 0, sizeof rt->seat_mastery_bonus);
     memset(rt->seat_spell_cooldown, 0, sizeof rt->seat_spell_cooldown);
     memset(rt->pending_spells, 0, sizeof rt->pending_spells);
+    rt->pending_player_summon[0] = '\0';
+    rt->pending_player_teleport = 0u;
+    rt->pending_special_mana_cost = 0;
     memset(rt->npc_rarity, 0, sizeof rt->npc_rarity);
     memset(rt->npc_elite_mods, 0, sizeof rt->npc_elite_mods);
 }
@@ -828,6 +946,38 @@ int rvn_app_runtime_init_world(struct rvn_app_runtime *rt,
             seat->max_mana = actor->max_mana;
         }
     }
+    if (rt->cfg.data_dir && rt->cfg.data_dir[0]) {
+        int mounted = 0;
+        if (!rt->sfx_dir_vfs) {
+            rt->sfx_dir_vfs = calloc(1, sizeof *rt->sfx_dir_vfs);
+            if (rt->sfx_dir_vfs) {
+                rvn_vfs_init(rt->sfx_dir_vfs);
+                if (rvn_vfs_mount_dir(rt->sfx_dir_vfs, rt->cfg.data_dir) == RVN_VFS_OK) {
+                    mounted = 1;
+                } else {
+                    rvn_vfs_destroy(rt->sfx_dir_vfs);
+                    free(rt->sfx_dir_vfs);
+                    rt->sfx_dir_vfs = NULL;
+                }
+            }
+        }
+        if (!rt->sfx_rvr_vfs) {
+            rt->sfx_rvr_vfs = calloc(1, sizeof *rt->sfx_rvr_vfs);
+            if (rt->sfx_rvr_vfs) {
+                rvn_vfs_init(rt->sfx_rvr_vfs);
+                if (rvn_vfs_mount_zip_under(rt->sfx_rvr_vfs, rt->cfg.data_dir,
+                                            "resources.rvr") == RVN_VFS_OK) {
+                    mounted = 1;
+                } else {
+                    rvn_vfs_destroy(rt->sfx_rvr_vfs);
+                    free(rt->sfx_rvr_vfs);
+                    rt->sfx_rvr_vfs = NULL;
+                }
+            }
+        }
+        if (mounted)
+            rt->sfx_miss_count = rt->sfx_miss_cursor = 0u;
+    }
     if (audio_enable && !rt->audio_dev)
         rvn_audio_device_open(&rt->audio, &rt->audio_dev);
     if (!audio_enable && rt->audio_dev)
@@ -1045,11 +1195,11 @@ static void sync_menu_settings(struct rvn_app_runtime *rt)
     rt->runtime_digest = rvn_app_runtime_digest(rt);
 }
 
-static struct rvn_combatant *nearest_enemy_from(const struct rvn_char_catalog *chars,
+static struct rvn_combatant *nearest_enemy_from_ex(const struct rvn_char_catalog *chars,
                                                 struct rvn_combatant *combatants,
                                                 uint32_t count,
                                                 const struct rvn_combatant *caster,
-                                                int32_t range)
+                                                int32_t range, int allow_flying_invuln)
 {
     if (!combatants || !count || !caster)
         return NULL;
@@ -1063,7 +1213,9 @@ static struct rvn_combatant *nearest_enemy_from(const struct rvn_char_catalog *c
     int64_t best = (int64_t)range * range;
     for (uint32_t i = 1; i < count; ++i) {
         struct rvn_combatant *candidate = &combatants[i];
-        if (candidate->hp <= 0 || candidate->state == RVN_COMBAT_DEAD || candidate->is_player)
+        if (candidate->hp <= 0 || candidate->state == RVN_COMBAT_DEAD || candidate->is_player ||
+            ((candidate->boss_flags & RVN_CF_INVULNERABLE) != 0u &&
+             !(allow_flying_invuln && (candidate->boss_flags & RVN_CF_FLYING) != 0u)))
             continue;
         const struct rvn_char_def *cand_def =
             chars && chars->chars && candidate->char_idx >= 0 &&
@@ -1082,6 +1234,15 @@ static struct rvn_combatant *nearest_enemy_from(const struct rvn_char_catalog *c
         }
     }
     return nearest;
+}
+
+static struct rvn_combatant *nearest_enemy_from(const struct rvn_char_catalog *chars,
+                                                struct rvn_combatant *combatants,
+                                                uint32_t count,
+                                                const struct rvn_combatant *caster,
+                                                int32_t range)
+{
+    return nearest_enemy_from_ex(chars, combatants, count, caster, range, 0);
 }
 
 static struct rvn_combatant *melee_hit_target(const struct rvn_app_runtime *rt,
@@ -1138,6 +1299,21 @@ static int32_t offset_coord(int32_t origin, int32_t offset)
     return clamp_coord((int64_t)origin + offset);
 }
 
+static int spell_is_ice(const struct rvn_spell_def *sdef,
+                        const struct rvn_spell_variant *var)
+{
+    static const char *const names[] = {
+        "ice arrow", "icebolt", "ice storm", "priest ice bolt", "priest ice storm"
+    };
+    if (sdef && sdef->damage_type == RVN_DT_FREEZE)
+        return 1;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if ((sdef && strcasecmp(sdef->name, names[i]) == 0) ||
+            (var && strcasecmp(var->name, names[i]) == 0))
+            return 1;
+    return 0;
+}
+
 static int spell_is_drain(const struct rvn_spell_def *sdef,
                           const struct rvn_spell_variant *var)
 {
@@ -1166,7 +1342,10 @@ static int spell_is_self_target(const struct rvn_spell_def *sdef,
         strcasecmp(var->effect_name, "paralize1") == 0)
         return 0;
     static const char *const names[] = {"Heal", "Advanced healing", "Priest Heal",
-        "HighPriest Heal", "Restore Life", "Revive", "Nourish", "CureP", "Cure Poison"};
+        "HighPriest Heal", "Restore Life", "Revive", "Nourish", "CureP", "Cure Poison",
+        "Invisible", "Invisibility", "Priest Invisibility", "Shield", "Magic Shield",
+        "Protection", "Iron Skin", "Aura", "Light", "Illumination", "Globe of Light",
+        "Teleport", "Teleporter", "Recall"};
     for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
         if (strcasecmp(var->name, names[i]) == 0 ||
             (sdef && strcasecmp(sdef->name, names[i]) == 0))
@@ -1185,6 +1364,104 @@ static int spell_is_self_target(const struct rvn_spell_def *sdef,
            strcasecmp(var->effect_name, "createfood") == 0;
 }
 
+int rvn_app_runtime_cast_npc_spell(struct rvn_app_runtime *rt,
+                                   struct rvn_combatant *caster,
+                                   struct rvn_combatant *target,
+                                   const char *spell_name,
+                                   const struct rvn_char_catalog *chars,
+                                   struct rvn_rng *rng,
+                                   char *out_summon_char, size_t summon_cap)
+{
+    if (!rt || !rt->campaign || !caster || !spell_name || !*spell_name ||
+        caster->hp <= 0 || caster->state != RVN_COMBAT_IDLE || caster->paralyze_ticks > 0)
+        return 0;
+
+    int summon = rvn_spell_is_summon_name(spell_name, out_summon_char, summon_cap);
+    int32_t vidx = rvn_spell_find_variant_by_name(&rt->campaign->spells, spell_name);
+    struct rvn_vfx_spawn_params vp = {0};
+    vp.scale_mul = 1.0f;
+    vp.frame_rate = 1.0f;
+    if (summon) {
+        if (vidx >= 0) {
+            const struct rvn_spell_variant *var = &rt->campaign->spells.variants[vidx];
+            if (var->mana_cost > 0 && caster->mana < var->mana_cost)
+                return 0;
+            if (var->mana_cost > 0)
+                caster->mana -= var->mana_cost;
+        }
+        snprintf(vp.model_path, sizeof vp.model_path, "%s", "Imagery/Magic/teleportation.I3D");
+        vp.x = caster->x;
+        vp.y = caster->y;
+        vp.z = clamp_vfx_coord((int64_t)caster->z + 8);
+        vp.max_ticks = 36u;
+        rvn_app_runtime_queue_vfx(rt, &vp);
+        rvn_app_runtime_play_sfx(rt, RVN_SFX_CAST);
+        return 2;
+    }
+    if (vidx < 0)
+        return 0;
+    const struct rvn_spell_variant *var = &rt->campaign->spells.variants[vidx];
+    const struct rvn_spell_def *sdef = var->spell_idx >= 0 &&
+        (uint32_t)var->spell_idx < rt->campaign->spells.spell_count
+        ? &rt->campaign->spells.spells[var->spell_idx] : NULL;
+    struct rvn_combatant *spell_target = spell_is_self_target(sdef, var) ? caster : target;
+    if (!spell_target || (var->mana_cost > 0 && caster->mana < var->mana_cost))
+        return 0;
+    int is_seat0 = spell_target->is_player && (!rt->coop_active ||
+        (spell_target != &rt->coop_combatants[1] &&
+         spell_target != &rt->coop_combatants[2] &&
+         spell_target != &rt->coop_combatants[3]));
+    struct rvn_char_sheet *target_sheet = (is_seat0 && rt->campaign) ? &rt->campaign->sheet : NULL;
+    if (rvn_spell_cast(caster, NULL, spell_target, target_sheet, &rt->campaign->spells,
+                       (uint32_t)vidx, chars ? chars : &rt->campaign->chars, rng, NULL) != 0)
+        return 0;
+    if (!target_sheet && spell_target->is_player && sdef && sdef->poison_chance > 0 &&
+        spell_target->hp > 0 && !spell_is_self_target(sdef, var) &&
+        !(spell_target->boss_flags & (RVN_CF_MAGIC_IMMUNE | RVN_CF_INVULNERABLE))) {
+        const struct rvn_char_def *def_char =
+            rvn_char_catalog_find(chars ? chars : &rt->campaign->chars, spell_target->name);
+        int32_t resistance = def_char ? def_char->damage_mods[RVN_DT_POISON] : 0;
+        uint32_t roll = rng ? rvn_rng_below(rng, 100) : 0;
+        if (roll < (uint32_t)sdef->poison_chance && resistance < 100) {
+            int32_t dur = var->loop_ticks > 0 ? var->loop_ticks : 60;
+            int64_t ticks = (int64_t)spell_target->poison_ticks + dur;
+            spell_target->poison_ticks = ticks > INT32_MAX ? INT32_MAX : (int32_t)ticks;
+        }
+    }
+
+    char vfx_path[128];
+    enum rvn_spell_vfx_mode vmode = RVN_SPELL_VFX_NORMAL;
+    rvn_spell_resolve_vfx(sdef, var, spell_name, vfx_path, sizeof vfx_path, &vmode);
+    snprintf(vp.model_path, sizeof vp.model_path, "%s", vfx_path);
+    vp.kind = vmode == RVN_SPELL_VFX_PROJECTILE ? RVN_VFX_PROJECTILE :
+              vmode == RVN_SPELL_VFX_BEAM ? RVN_VFX_BEAM : RVN_VFX_NORMAL;
+    const struct rvn_combatant *anchor =
+        (vmode == RVN_SPELL_VFX_CASTER || vmode == RVN_SPELL_VFX_PROJECTILE ||
+         vmode == RVN_SPELL_VFX_BEAM) ? caster : spell_target;
+    vp.x = clamp_vfx_coord((int64_t)anchor->x + var->pos_x);
+    vp.y = clamp_vfx_coord((int64_t)anchor->y + var->pos_y);
+    vp.z = clamp_vfx_coord((int64_t)anchor->z + var->pos_z + var->height +
+                           (vmode == RVN_SPELL_VFX_PROJECTILE || vmode == RVN_SPELL_VFX_BEAM ? 32 : 8));
+    vp.target_x = spell_target->x;
+    vp.target_y = spell_target->y;
+    vp.target_z = clamp_vfx_coord((int64_t)spell_target->z + 32);
+    vp.max_ticks = var->duration_ticks ? (var->duration_ticks > 120u ? 120u : var->duration_ticks) : 45u;
+    if (sdef && (sdef->light_rgb[0] || sdef->light_rgb[1] || sdef->light_rgb[2])) {
+        vp.has_light = 1u;
+        vp.light_r = sdef->light_rgb[0];
+        vp.light_g = sdef->light_rgb[1];
+        vp.light_b = sdef->light_rgb[2];
+        vp.light_intensity = sdef->light_intensity ? sdef->light_intensity : 180u;
+        vp.light_radius = 240u;
+        vp.light_mult = sdef->light_mult ? sdef->light_mult : 20u;
+    }
+    rvn_app_runtime_queue_vfx(rt, &vp);
+    if (var->play_sfx[0])
+        rvn_app_runtime_play_effect_wav(rt, var->play_sfx);
+    rvn_app_runtime_play_sfx(rt, RVN_SFX_CAST);
+    return 1;
+}
+
 static void apply_spell_aoe_pulse(struct rvn_app_runtime *rt, uint8_t seat,
                                   struct rvn_combatant *caster, struct rvn_char_sheet *sheet,
                                   const struct rvn_char_catalog *chars,
@@ -1194,6 +1471,14 @@ static void apply_spell_aoe_pulse(struct rvn_app_runtime *rt, uint8_t seat,
                                   int32_t only_target_idx, int64_t bonus_damage, struct rvn_rng *rng)
 {
     if (max_hits == 0) return;
+    const struct rvn_spell_variant *var = NULL;
+    const struct rvn_spell_def *sdef = NULL;
+    if (rt->campaign && variant_idx < rt->campaign->spells.variant_count) {
+        var = &rt->campaign->spells.variants[variant_idx];
+        if (var->spell_idx >= 0 && (uint32_t)var->spell_idx < rt->campaign->spells.spell_count)
+            sdef = &rt->campaign->spells.spells[var->spell_idx];
+    }
+    int is_ice = spell_is_ice(sdef, var);
     int32_t ci = caster->char_idx >= 0 ? caster->char_idx :
         (combatants && combatant_count ? combatants[0].char_idx : -1);
     const struct rvn_char_def *cd = chars && chars->chars && ci >= 0 &&
@@ -1210,7 +1495,10 @@ static void apply_spell_aoe_pulse(struct rvn_app_runtime *rt, uint8_t seat,
             (uint32_t)c->char_idx < chars->char_count ? &chars->chars[c->char_idx] : NULL;
         int64_t dx = (int64_t)c->x - tx, dy = (int64_t)c->y - ty;
         if (c == caster || c == skip_target || c->is_player || c->hp <= 0 ||
-            c->state == RVN_COMBAT_DEAD || (cd && (!d || !rvn_char_is_hostile(cd, d, 0))) ||
+            c->state == RVN_COMBAT_DEAD ||
+            ((c->boss_flags & RVN_CF_INVULNERABLE) != 0u &&
+             !(is_ice && (c->boss_flags & RVN_CF_FLYING) != 0u)) ||
+            (cd && (!d || !rvn_char_is_hostile(cd, d, 0))) ||
             (only_target_idx < 0 && (llabs(dx) > radius || llabs(dy) > radius ||
             dx * dx > (int64_t)radius * radius - dy * dy)))
             continue;
@@ -1268,11 +1556,9 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
     }
 
     int gameplay = rvn_screen_is_gameplay_ctx(&rt->screen);
-    if (cmd->action == RVN_ACT_PAUSE && cmd->edge == RVN_EDGE_PRESS) {
-        if (gameplay)
-            rvn_screen_push(&rt->screen, RVN_SCREEN_PAUSE);
-        else
-            rvn_screen_handle_cmd(&rt->screen, cmd);
+    int pause = cmd->action == RVN_ACT_PAUSE && cmd->edge == RVN_EDGE_PRESS;
+    if (gameplay && pause) {
+        rvn_screen_push(&rt->screen, RVN_SCREEN_PAUSE);
         sync_menu_settings(rt);
         return 1;
     }
@@ -1285,20 +1571,24 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
             else if (cmd->action == RVN_ACT_MOVE_Y)
                 rt->seat_move_y[cmd->seat] = 0;
         }
-        enum rvn_screen_id prev_screen = rvn_screen_current(&rt->screen);
+        enum rvn_screen_id before = rvn_screen_current(&rt->screen);
         int prev_save_mode = rt->screen.save_mode;
         uint64_t prev_tr = rt->screen.transitions;
         uint32_t prev_focus = rt->screen.depth ? rt->screen.focus[rt->screen.depth - 1u] : 0u;
         uint32_t item_count = rvn_screen_items(&rt->screen, NULL, 0);
         int handled = rvn_screen_handle_cmd(&rt->screen, cmd);
-        if (prev_screen == RVN_SCREEN_LOAD_SAVE && rt->screen.transitions != prev_tr &&
+        enum rvn_screen_id after = rvn_screen_current(&rt->screen);
+        if (before == RVN_SCREEN_LOAD_SAVE && rt->screen.transitions != prev_tr &&
             cmd->edge == RVN_EDGE_PRESS && cmd->action == RVN_ACT_MENU_CONFIRM &&
             item_count > 0 && (prev_focus % item_count) < 4u) {
             rt->pending_save_op = prev_save_mode ? RVN_APP_SAVE_OP_SAVE : RVN_APP_SAVE_OP_LOAD;
             rt->pending_save_slot = rt->screen.selected_slot;
         }
+        if (before != RVN_SCREEN_CREDITS && after == RVN_SCREEN_CREDITS &&
+            rt->cfg.data_dir && *rt->cfg.data_dir)
+            (void)rvn_app_runtime_play_movie(rt, "MIX_CREDITS.SMK");
         sync_menu_settings(rt);
-        return handled;
+        return pause ? 1 : handled;
     }
 
     if (rt->coop_active && cmd->seat > 0 && cmd->seat < rt->cfg.coop_seats &&
@@ -1353,7 +1643,7 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
         struct rvn_combatant *caster = seat == 0
             ? (combatants && combatant_count ? &combatants[0] : NULL)
             : &rt->coop_combatants[seat];
-        if (!caster || caster->hp <= 0 || caster->state == RVN_COMBAT_DEAD ||
+        if (!caster || caster->hp <= 0 || caster->state == RVN_COMBAT_DEAD || caster->paralyze_ticks > 0 ||
             (rt->endless_ready && rt->hero[seat].hc_dead))
             return 0;
         if (rt->seat_spell_cooldown[seat])
@@ -1371,12 +1661,56 @@ int rvn_app_runtime_handle_cmd(struct rvn_app_runtime *rt, const struct rvn_cmd 
                 (uint32_t)var->spell_idx < rt->campaign->spells.spell_count)
                 sdef = &rt->campaign->spells.spells[var->spell_idx];
         }
+        if (var && sdef) {
+            char summon_buf[48];
+            int summon = rvn_spell_is_summon_name(var->name, summon_buf, sizeof summon_buf) ||
+                         rvn_spell_is_summon_name(sdef->name, summon_buf, sizeof summon_buf);
+            int teleport = (strcasecmp(var->name, "Recall") == 0 ||
+                            strcasecmp(sdef->name, "Recall") == 0) ? 2 :
+                           (strcasecmp(var->name, "Teleport") == 0 ||
+                            strcasecmp(sdef->name, "Teleport") == 0 ||
+                            strcasecmp(var->name, "Teleporter") == 0 ||
+                            strcasecmp(sdef->name, "Teleporter") == 0) ? 1 : 0;
+            if (summon || teleport) {
+                if (seat != 0) {
+                    snprintf(rt->toast, sizeof rt->toast, "HOST ONLY SPELL");
+                    rt->toast_ticks = 30u;
+                    return 1;
+                }
+                struct rvn_char_sheet *sheet = &rt->campaign->sheet;
+                if (sheet->spell_cooldown || sheet->skills[2] < var->req_skill ||
+                    var->mana_cost < 0 || caster->mana < var->mana_cost)
+                    return 1;
+                caster->mana -= var->mana_cost;
+                sheet->spell_cooldown = var->wait_ticks > 0 ? (uint32_t)var->wait_ticks : 10u;
+                rt->seat_spell_cooldown[seat] = 18u;
+                snprintf(caster->anim_state, sizeof caster->anim_state, "%s",
+                         *sdef->anim_name ? sdef->anim_name : "invoke1");
+                struct rvn_vfx_spawn_params vp = {0};
+                snprintf(vp.model_path, sizeof vp.model_path, "%s", "Imagery/Magic/teleportation.I3D");
+                vp.x = caster->x;
+                vp.y = caster->y;
+                vp.z = clamp_vfx_coord((int64_t)caster->z + 8);
+                vp.scale_mul = 1.0f;
+                vp.frame_rate = 1.0f;
+                vp.max_ticks = 36u;
+                rvn_app_runtime_queue_vfx(rt, &vp);
+                rvn_app_runtime_play_sfx(rt, RVN_SFX_CAST);
+                rt->pending_special_mana_cost = var->mana_cost;
+                if (summon)
+                    snprintf(rt->pending_player_summon, sizeof rt->pending_player_summon, "%s", summon_buf);
+                else
+                    rt->pending_player_teleport = (uint8_t)teleport;
+                return 1;
+            }
+        }
         char vfx_path[128];
         enum rvn_spell_vfx_mode vmode = RVN_SPELL_VFX_NORMAL;
         rvn_spell_resolve_vfx(sdef, var, NULL, vfx_path, sizeof vfx_path, &vmode);
 
+        int is_ice = spell_is_ice(sdef, var);
         struct rvn_combatant *target =
-            nearest_enemy_from(chars, combatants, combatant_count, caster, 320);
+            nearest_enemy_from_ex(chars, combatants, combatant_count, caster, 320, is_ice);
         const int is_self_spell = spell_is_self_target(sdef, var);
         if (!target && !is_self_spell && spell_is_drain(sdef, var)) {
             rt->seat_spell_cooldown[seat] = 18;
@@ -1636,11 +1970,11 @@ int rvn_app_runtime_handle_pointer(struct rvn_app_runtime *rt, int32_t x, int32_
     }
     if (!rvn_app_runtime_menu_blocks_gameplay(rt))
         return 0;
-    enum rvn_screen_id prev_screen = rvn_screen_current(&rt->screen);
+    enum rvn_screen_id before = rvn_screen_current(&rt->screen);
     int prev_save_mode = rt->screen.save_mode;
     uint64_t prev_tr = rt->screen.transitions;
     uint32_t clicked_slot = UINT32_MAX;
-    if (prev_screen == RVN_SCREEN_LOAD_SAVE && pressed) {
+    if (before == RVN_SCREEN_LOAD_SAVE && pressed) {
         int64_t px = x, py = y;
         if (kind == RVN_DEV_TOUCH) {
             int32_t vw = rt->screen.viewport_w > 0 ? rt->screen.viewport_w : 640;
@@ -1662,11 +1996,15 @@ int rvn_app_runtime_handle_pointer(struct rvn_app_runtime *rt, int32_t x, int32_
         }
     }
     int handled = rvn_screen_handle_pointer(&rt->screen, x, y, kind, pressed);
-    if (prev_screen == RVN_SCREEN_LOAD_SAVE && pressed &&
+    enum rvn_screen_id after = rvn_screen_current(&rt->screen);
+    if (before == RVN_SCREEN_LOAD_SAVE && pressed &&
         rt->screen.transitions != prev_tr && clicked_slot < 4u) {
         rt->pending_save_op = prev_save_mode ? RVN_APP_SAVE_OP_SAVE : RVN_APP_SAVE_OP_LOAD;
         rt->pending_save_slot = rt->screen.selected_slot;
     }
+    if (before != RVN_SCREEN_CREDITS && after == RVN_SCREEN_CREDITS &&
+        rt->cfg.data_dir && *rt->cfg.data_dir)
+        (void)rvn_app_runtime_play_movie(rt, "MIX_CREDITS.SMK");
     if (handled)
         sync_menu_settings(rt);
     return handled;
@@ -2055,6 +2393,22 @@ static int32_t resolve_pending_target_idx(const struct rvn_app_pending_spell *ps
     return 0;
 }
 
+static void reap_inactive_music(struct rvn_app_runtime *rt)
+{
+    const uint8_t other = (uint8_t)(rt->music_active_slot ^ 1u);
+    if (!rt->music_slot_open[other])
+        return;
+    rvn_audio_device_lock(rt->audio_dev);
+    const int fading = rvn_audio_mixer_music_fading(&rt->audio);
+    const struct rvn_audio_stream *from = rt->audio.music_fade_from;
+    const struct rvn_audio_stream *cur = rt->audio.music;
+    rvn_audio_device_unlock(rt->audio_dev);
+    if ((fading && from == &rt->music_streams[other]) || cur == &rt->music_streams[other])
+        return;
+    rvn_audio_stream_close(&rt->music_streams[other]);
+    rt->music_slot_open[other] = 0u;
+}
+
 void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
                           const struct rvn_walkmap *wm_opt,
                           struct rvn_combatant *combatants, uint32_t combatant_count,
@@ -2063,6 +2417,7 @@ void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
 {
     if (!rt)
         return;
+    reap_inactive_music(rt);
     if (chars_opt)
         rt->char_catalog = chars_opt;
     retry_pending_hardcore_deaths(rt);
@@ -2168,6 +2523,10 @@ void rvn_app_runtime_tick(struct rvn_app_runtime *rt, uint64_t tick_index,
                 (rt->endless_ready && rt->cfg.endless_hardcore && rt->hero[s].hc_dead))
                 continue;
             struct rvn_nav_actor *nav = &rt->coop.seats[s].nav;
+            if (rt->coop_combatants[s].paralyze_ticks > 0) {
+                nav->moving = 0u;
+                continue;
+            }
             int32_t mx = rt->seat_move_x[s];
             int32_t my = rt->seat_move_y[s];
             int controlled = mx != 0 || my != 0;
@@ -3495,6 +3854,35 @@ cleanup:
     return alive;
 }
 
+int rvn_app_runtime_export_retail_sav(const struct rvn_app_runtime *rt, const char *path)
+{
+    if (!rt || !rt->campaign || !path || !*path) return -1;
+    struct rvn_sav sav;
+    rvn_sav_init(&sav);
+    sav.version = RVN_SAVE_VERSION;
+    int ok = snprintf(sav.module_name, sizeof sav.module_name, "%s",
+                      rt->campaign->module_name) < (int)sizeof sav.module_name &&
+        rvn_script_vm_export_sav(&rt->campaign->vm, &sav) == RVN_SCRIPT_OK &&
+        rvn_persist_sav_save_file(path, &sav) == RVN_PERSIST_OK;
+    rvn_sav_free(&sav);
+    return ok ? 0 : -1;
+}
+
+int rvn_app_runtime_import_retail_sav(struct rvn_app_runtime *rt, const char *path)
+{
+    if (!rt || !rt->campaign || !path || !*path) return -1;
+    struct rvn_sav sav;
+    rvn_sav_init(&sav);
+    int ok = rvn_persist_sav_load_file(path, &sav) == RVN_PERSIST_OK &&
+        (!sav.module_name[0] || !rt->campaign->module_name[0] ||
+         strcasecmp(sav.module_name, rt->campaign->module_name) == 0) &&
+        rvn_script_vm_import_sav(&rt->campaign->vm, &sav) == RVN_SCRIPT_OK;
+    rvn_sav_free(&sav);
+    if (!ok) return -1;
+    advance_campaign_gen(rt);
+    return 0;
+}
+
 int rvn_app_runtime_quick_load(struct rvn_app_runtime *rt,
                                struct rvn_world *world_opt,
                                struct rvn_walkmap *wm_opt,
@@ -3664,6 +4052,8 @@ int rvn_app_runtime_quick_load(struct rvn_app_runtime *rt,
 
     if (rt->campaign && rvn_campaign_from_snapshot(rt->campaign, snap) != RVN_CAMPAIGN_OK)
         goto cleanup;
+    if (rt->campaign)
+        advance_campaign_gen(rt);
 
     /* All fallible operations are complete. */
     if (has_next_world) {
@@ -3759,6 +4149,9 @@ int rvn_app_runtime_quick_load(struct rvn_app_runtime *rt,
     rt->pending_hc_death_mask = 0;
     memset(rt->pending_hc_entries, 0, sizeof rt->pending_hc_entries);
     rt->last_combat_step_tick = UINT64_MAX;
+    rt->pending_player_summon[0] = '\0';
+    rt->pending_player_teleport = 0u;
+    rt->pending_special_mana_cost = 0;
     rt->runtime_digest = rvn_app_runtime_digest(rt);
     result = 0;
 
@@ -3825,8 +4218,8 @@ int rvn_app_runtime_process_save_op(struct rvn_app_runtime *rt,
                 rvn_screen_replace(&rt->screen, RVN_SCREEN_GAMEPLAY);
             snprintf(rt->toast, sizeof rt->toast, "LOADED SLOT %u", number);
             rt->toast_ticks = 45;
-            result = world_opt && (rvn_world_hash(world_opt) != world_before ||
-                world_opt->level != level_before || world_opt->entity_count != cnt_before) ? 2 : 1;
+            result = (world_opt && (rvn_world_hash(world_opt) != world_before ||
+                world_opt->level != level_before || world_opt->entity_count != cnt_before)) ? 2 : 1;
         } else {
             rvn_screen_show_error(&rt->screen, "Quick-load failed");
         }
@@ -3973,84 +4366,212 @@ void rvn_app_runtime_cycle_spell(struct rvn_app_runtime *rt, int32_t delta)
     rvn_app_runtime_select_spell(rt, (uint32_t)next);
 }
 
-void rvn_app_runtime_play_effect_wav(struct rvn_app_runtime *rt, const char *effect_name)
+void rvn_app_runtime_stop_speech(struct rvn_app_runtime *rt)
+{
+    if (!rt || !rt->speech_voice_id)
+        return;
+    if (rt->audio_dev)
+        rvn_audio_device_lock(rt->audio_dev);
+    rvn_audio_mixer_stop(&rt->audio, rt->speech_voice_id);
+    rt->speech_voice_id = 0u;
+    if (rt->audio_dev)
+        rvn_audio_device_unlock(rt->audio_dev);
+}
+
+uint32_t rvn_app_runtime_play_speech_mp3(struct rvn_app_runtime *rt, const char *dialog_tag)
+{
+    rvn_app_runtime_stop_speech(rt);
+    if (!rt || !rt->audio_dev || !rt->cfg.data_dir || !dialog_tag || !*dialog_tag)
+        return 0u;
+
+    const char trim[] = " \"'";
+    dialog_tag += strspn(dialog_tag, trim);
+    size_t tag_len = strlen(dialog_tag);
+    while (tag_len && strchr(trim, dialog_tag[tag_len - 1u]))
+        --tag_len;
+    char clean[96];
+    if (!tag_len || tag_len >= sizeof clean)
+        return 0u;
+    memcpy(clean, dialog_tag, tag_len);
+    clean[tag_len] = '\0';
+    if (strpbrk(clean, "/\\") || strstr(clean, ".."))
+        return 0u;
+    for (size_t i = 0; i < tag_len; ++i) {
+        if (iscntrl((unsigned char)clean[i]))
+            return 0u;
+    }
+
+    if (!rt->speech_rvm_vfs) {
+        struct rvn_vfs *vfs = calloc(1, sizeof *vfs);
+        if (vfs) {
+            rvn_vfs_init(vfs);
+            if (rvn_vfs_mount_zip_under(vfs, rt->cfg.data_dir, "Modules/Ahkuilon.rvm") == RVN_VFS_OK ||
+                rvn_vfs_mount_zip_under(vfs, rt->cfg.data_dir, "Ahkuilon.rvm") == RVN_VFS_OK) {
+                rt->speech_rvm_vfs = vfs;
+            } else {
+                rvn_vfs_destroy(vfs);
+                free(vfs);
+            }
+        }
+    }
+
+    const int has_ext = tag_len >= 4u && clean[tag_len - 4u] == '.' &&
+                        tolower((unsigned char)clean[tag_len - 3u]) == 'm' &&
+                        tolower((unsigned char)clean[tag_len - 2u]) == 'p' &&
+                        clean[tag_len - 1u] == '3';
+    char rel[160];
+    snprintf(rel, sizeof rel, "Sound/english/%s%s", clean, has_ext ? "" : ".mp3");
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    const int got = (rt->sfx_dir_vfs &&
+                     rvn_vfs_read(rt->sfx_dir_vfs, rel, 4u << 20, &buf, &len) == RVN_VFS_OK) ||
+                    (rt->speech_rvm_vfs &&
+                     rvn_vfs_read(rt->speech_rvm_vfs, rel, 4u << 20, &buf, &len) == RVN_VFS_OK);
+    if (!got || !buf) {
+        free(buf);
+        return 0u;
+    }
+
+    struct rvn_audio_clip clip = {0};
+    enum rvn_audio_err decoded = rvn_audio_decode_mp3(buf, len, &clip);
+    free(buf);
+    if (decoded != RVN_AUDIO_OK || clip.frame_count == 0u) {
+        rvn_audio_clip_free(&clip);
+        return 0u;
+    }
+
+    uint64_t ticks = ((uint64_t)clip.frame_count * 30u + RVN_AUDIO_RATE - 1u) / RVN_AUDIO_RATE;
+    if (ticks < 1u)
+        ticks = 1u;
+    if (ticks > 1800u)
+        ticks = 1800u;
+
+    rvn_audio_device_lock(rt->audio_dev);
+    struct rvn_audio_clip old = rt->speech_clip;
+    rt->speech_clip = clip;
+    enum rvn_audio_err play_err = rvn_audio_mixer_play(&rt->audio, &rt->speech_clip, 240, 0, 0, &rt->speech_voice_id);
+    if (play_err != RVN_AUDIO_OK)
+        rt->speech_voice_id = 0u;
+    rvn_audio_device_unlock(rt->audio_dev);
+    rvn_audio_clip_free(&old);
+    if (play_err != RVN_AUDIO_OK)
+        return 0u;
+    return (uint32_t)ticks;
+}
+
+static void play_effect_wav_internal(struct rvn_app_runtime *rt, const char *effect_name,
+                                     uint8_t gain, int8_t pan)
 {
     if (!rt || !rt->audio_dev || !rt->cfg.data_dir || !effect_name || !*effect_name)
         return;
     rvn_audio_device_lock(rt->audio_dev);
-    for (uint32_t i = 0; i < rt->extra_sfx_count && i < 16u; ++i) {
+    for (uint32_t i = 0; i < rt->extra_sfx_count && i < RVN_APP_EXTRA_SFX_CAP; ++i) {
         if (strcasecmp(rt->extra_sfx_name[i], effect_name) == 0) {
-            (void)rvn_audio_mixer_play(&rt->audio, &rt->extra_sfx[i], 210, 0, 0, NULL);
+            (void)rvn_audio_mixer_play(&rt->audio, &rt->extra_sfx[i], gain, pan, 0, NULL);
             rvn_audio_device_unlock(rt->audio_dev);
             return;
         }
     }
     rvn_audio_device_unlock(rt->audio_dev);
+    for (uint32_t i = 0; i < rt->sfx_miss_count; ++i) {
+        if (strcasecmp(rt->sfx_miss_name[i], effect_name) == 0)
+            return;
+    }
+
     char rel[128];
     const int has_ext = strstr(effect_name, ".wav") != NULL || strstr(effect_name, ".WAV") != NULL;
     snprintf(rel, sizeof rel, has_ext ? "Sound/effects/%s" : "Sound/effects/%s.wav", effect_name);
-    struct rvn_vfs mounts[2];
-    rvn_vfs_init(&mounts[0]);
-    rvn_vfs_init(&mounts[1]);
-    rvn_vfs_mount_dir(&mounts[0], rt->cfg.data_dir);
-    (void)rvn_vfs_mount_zip_under(&mounts[1], rt->cfg.data_dir, "resources.rvr");
     uint8_t *buf = NULL;
     size_t len = 0;
-    int got = (rvn_vfs_read(&mounts[0], rel, 2u << 20, &buf, &len) == RVN_VFS_OK) ||
-              (rvn_vfs_read(&mounts[1], rel, 2u << 20, &buf, &len) == RVN_VFS_OK);
-    if (got && buf) {
-        struct rvn_audio_clip clip = {0};
-        if (rvn_audio_decode_wav(buf, len, &clip) == RVN_AUDIO_OK) {
-            struct rvn_audio_clip old_clip = {0};
-            uint32_t slot;
-            rvn_audio_device_lock(rt->audio_dev);
-            if (rt->extra_sfx_count < 16u) {
-                slot = rt->extra_sfx_count++;
-            } else {
-                slot = rt->extra_sfx_evict % 16u;
-                uint32_t off;
-                for (off = 0u; off < 16u; ++off) {
-                    uint32_t cand = (rt->extra_sfx_evict + off) % 16u;
-                    uint32_t i;
-                    for (i = 0u; i < RVN_AUDIO_MAX_VOICES; ++i) {
-                        const struct rvn_audio_voice *v = &rt->audio.voices[i];
-                        if (v->active && v->clip == &rt->extra_sfx[cand])
-                            break;
-                    }
-                    if (i == RVN_AUDIO_MAX_VOICES) {
-                        slot = cand;
-                        break;
-                    }
-                }
-                if (off == 16u) {
-                    for (uint32_t i = 0u; i < RVN_AUDIO_MAX_VOICES; ++i) {
-                        struct rvn_audio_voice *v = &rt->audio.voices[i];
-                        if (v->clip == &rt->extra_sfx[slot]) {
-                            v->active = 0;
-                            v->clip = NULL;
-                        }
-                    }
-                }
-                old_clip = rt->extra_sfx[slot];
-                rt->extra_sfx_evict = (slot + 1u) % 16u;
-            }
-            rt->extra_sfx[slot] = clip;
-            snprintf(rt->extra_sfx_name[slot], sizeof rt->extra_sfx_name[slot], "%.31s", effect_name);
-            (void)rvn_audio_mixer_play(&rt->audio, &rt->extra_sfx[slot], 210, 0, 0, NULL);
-            rvn_audio_device_unlock(rt->audio_dev);
-            rvn_audio_clip_free(&old_clip);
-        } else {
-            rvn_audio_clip_free(&clip);
-        }
-        free(buf);
+    const int got = (rt->sfx_dir_vfs &&
+                     rvn_vfs_read(rt->sfx_dir_vfs, rel, 2u << 20, &buf, &len) == RVN_VFS_OK) ||
+                    (rt->sfx_rvr_vfs &&
+                     rvn_vfs_read(rt->sfx_rvr_vfs, rel, 2u << 20, &buf, &len) == RVN_VFS_OK);
+    struct rvn_audio_clip clip = {0};
+    const int decoded = got && buf && rvn_audio_decode_wav(buf, len, &clip) == RVN_AUDIO_OK;
+    free(buf);
+    if (!decoded) {
+        rvn_audio_clip_free(&clip);
+        const uint32_t miss = rt->sfx_miss_cursor % RVN_APP_SFX_MISS_CAP;
+        snprintf(rt->sfx_miss_name[miss], sizeof rt->sfx_miss_name[miss], "%.31s", effect_name);
+        ++rt->sfx_miss_cursor;
+        if (rt->sfx_miss_count < RVN_APP_SFX_MISS_CAP)
+            ++rt->sfx_miss_count;
+        return;
     }
-    rvn_vfs_destroy(&mounts[0]);
-    rvn_vfs_destroy(&mounts[1]);
+
+    struct rvn_audio_clip old_clip = {0};
+    uint32_t slot;
+    rvn_audio_device_lock(rt->audio_dev);
+    if (rt->extra_sfx_count < RVN_APP_EXTRA_SFX_CAP) {
+        slot = rt->extra_sfx_count++;
+    } else {
+        slot = rt->extra_sfx_evict % RVN_APP_EXTRA_SFX_CAP;
+        uint32_t off;
+        for (off = 0u; off < RVN_APP_EXTRA_SFX_CAP; ++off) {
+            uint32_t cand = (rt->extra_sfx_evict + off) % RVN_APP_EXTRA_SFX_CAP;
+            uint32_t i;
+            for (i = 0u; i < RVN_AUDIO_MAX_VOICES; ++i) {
+                const struct rvn_audio_voice *v = &rt->audio.voices[i];
+                if (v->active && v->clip == &rt->extra_sfx[cand])
+                    break;
+            }
+            if (i == RVN_AUDIO_MAX_VOICES) {
+                slot = cand;
+                break;
+            }
+        }
+        if (off == RVN_APP_EXTRA_SFX_CAP) {
+            for (uint32_t i = 0u; i < RVN_AUDIO_MAX_VOICES; ++i) {
+                struct rvn_audio_voice *v = &rt->audio.voices[i];
+                if (v->clip == &rt->extra_sfx[slot]) {
+                    v->active = 0;
+                    v->clip = NULL;
+                }
+            }
+        }
+        old_clip = rt->extra_sfx[slot];
+        rt->extra_sfx_evict = (slot + 1u) % RVN_APP_EXTRA_SFX_CAP;
+    }
+    rt->extra_sfx[slot] = clip;
+    snprintf(rt->extra_sfx_name[slot], sizeof rt->extra_sfx_name[slot], "%.31s", effect_name);
+    (void)rvn_audio_mixer_play(&rt->audio, &rt->extra_sfx[slot], gain, pan, 0, NULL);
+    rvn_audio_device_unlock(rt->audio_dev);
+    rvn_audio_clip_free(&old_clip);
+}
+
+void rvn_app_runtime_play_effect_wav(struct rvn_app_runtime *rt, const char *effect_name)
+{
+    play_effect_wav_internal(rt, effect_name, 210, 0);
+}
+
+void rvn_app_runtime_play_effect_wav_at(struct rvn_app_runtime *rt, const char *effect_name,
+                                       int32_t dx, int32_t dy, int32_t max_dist, uint8_t base_gain)
+{
+    uint8_t gain;
+    int8_t pan;
+    rvn_audio_compute_spatial(dx, dy, max_dist, base_gain, &gain, &pan);
+    if (gain == 0u)
+        return;
+    play_effect_wav_internal(rt, effect_name, gain, pan);
+}
+
+static int str_contains_ci(const char *hay, const char *needle)
+{
+    for (; *hay; hay++) {
+        const char *h = hay, *n = needle;
+        while (*h && *n && tolower((unsigned char)*h) == tolower((unsigned char)*n)) {
+            h++;
+            n++;
+        }
+        if (!*n) return 1;
+    }
+    return !*needle;
 }
 
 void rvn_app_runtime_sync_area_music(struct rvn_app_runtime *rt, const char *area_name)
 {
-    if (!rt || !rt->area_music || !rt->cfg.data_dir || !area_name || !*area_name)
+    if (!rt || !area_name || !*area_name)
         return;
     if (strcmp(rt->music_area, area_name) == 0)
         return;
@@ -4058,11 +4579,27 @@ void rvn_app_runtime_sync_area_music(struct rvn_app_runtime *rt, const char *are
     snprintf(rt->music_area, sizeof rt->music_area, "%s", area_name);
     const struct rvn_audio_area_playlist *pl =
         rvn_audio_find_area_playlist(rt->area_music, area_name);
-    if (!pl || pl->track_count == 0u || pl->tracks[0] == 0u)
+    uint8_t wet = 0u, decay = 0u;
+    if (pl)
+        rvn_audio_eax_reverb_params(pl->audio_env, &wet, &decay);
+    else if (str_contains_ci(area_name, "cave") || str_contains_ci(area_name, "crypt") ||
+             str_contains_ci(area_name, "dungeon") || str_contains_ci(area_name, "mine") || str_contains_ci(area_name, "sewer"))
+        rvn_audio_eax_reverb_params(8, &wet, &decay);
+    else if (str_contains_ci(area_name, "keep") || str_contains_ci(area_name, "castle") ||
+             str_contains_ci(area_name, "temple") || str_contains_ci(area_name, "hall") || str_contains_ci(area_name, "tomb"))
+        rvn_audio_eax_reverb_params(5, &wet, &decay);
+    rvn_audio_device_lock(rt->audio_dev);
+    rvn_audio_mixer_set_reverb(&rt->audio, wet, decay);
+    rvn_audio_device_unlock(rt->audio_dev);
+
+    if (!rt->cfg.data_dir || !pl || pl->track_count == 0u || pl->tracks[0] == 0u)
+        return;
+    const uint32_t track_no = pl->tracks[0];
+    if (track_no == rt->music_track_no && rt->music_slot_open[rt->music_active_slot])
         return;
 
     char rel[64];
-    if (rvn_audio_track_filename(pl->tracks[0], rel, sizeof rel) != 0)
+    if (rvn_audio_track_filename(track_no, rel, sizeof rel) != 0)
         return;
     int path_len = snprintf(NULL, 0, "%s/%s", rt->cfg.data_dir, rel);
     if (path_len <= 0)
@@ -4072,20 +4609,27 @@ void rvn_app_runtime_sync_area_music(struct rvn_app_runtime *rt, const char *are
         return;
     snprintf(full, (size_t)path_len + 1u, "%s/%s", rt->cfg.data_dir, rel);
 
-    const int had_dev = rt->audio_dev != NULL;
-    if (had_dev)
-        rvn_audio_device_close(&rt->audio_dev);
-    rvn_audio_mixer_set_music(&rt->audio, NULL);
-    if (rt->music_open) {
-        rvn_audio_stream_close(&rt->music_stream);
-        rt->music_open = 0;
+    const uint8_t next = (uint8_t)(rt->music_active_slot ^ 1u);
+    if (rt->music_slot_open[next]) {
+        rvn_audio_device_lock(rt->audio_dev);
+        if (rvn_audio_mixer_music_fading(&rt->audio) &&
+            rt->audio.music_fade_from == &rt->music_streams[next]) {
+            rvn_audio_mixer_set_music(&rt->audio, rt->music_slot_open[rt->music_active_slot]
+                ? &rt->music_streams[rt->music_active_slot] : NULL);
+        }
+        rvn_audio_device_unlock(rt->audio_dev);
+        rvn_audio_stream_close(&rt->music_streams[next]);
+        rt->music_slot_open[next] = 0u;
     }
-    rvn_audio_stream_init(&rt->music_stream);
-    if (rvn_audio_stream_open_ogg_file(&rt->music_stream, full, 1) == RVN_AUDIO_OK) {
-        rt->music_open = 1;
-        rvn_audio_mixer_set_music(&rt->audio, &rt->music_stream);
+    rvn_audio_stream_init(&rt->music_streams[next]);
+    if (rvn_audio_stream_open_ogg_file(&rt->music_streams[next], full, 1) == RVN_AUDIO_OK) {
+        rvn_audio_device_lock(rt->audio_dev);
+        rvn_audio_mixer_crossfade_music(&rt->audio, &rt->music_streams[next],
+                                       (RVN_AUDIO_RATE * 2u) / 5u);
+        rt->music_slot_open[next] = 1u;
+        rt->music_active_slot = next;
+        rt->music_track_no = track_no;
+        rvn_audio_device_unlock(rt->audio_dev);
     }
-    if (had_dev)
-        (void)rvn_audio_device_open(&rt->audio, &rt->audio_dev);
     free(full);
 }

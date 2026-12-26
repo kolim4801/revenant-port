@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.0.0 (2026-12-26) — Stable Release
+
+- Batch A1–A20 restored retail poison and daylight rules, crossbow equipment
+  masks, spell descriptions, kill XP, `PLAYERLEVEL` synchronization, and shop
+  sell prices. Added spell and item hover tooltips and preserved quick-orb
+  bindings across saves and loads.
+- Stage B improved movement and presentation with collision-safe ramps and
+  corner sliding, camera snaps on teleport, eased fades, and an audio soft limiter.
+- Stage C reduced bloom work, skipped reverb on silent input, and sped up the
+  2×2 automap blit while preserving output.
+- Live VIM1S Mali-G31 measurements reached 63–65.5 FPS typical and
+  48.1–48.7 FPS under stress. Reported CTest results were 52/52 with both synthetic
+  and retail data.
+- Added a clean-room installer that verifies user-supplied GOG 1.22L data,
+  installs the release binaries on request, and retains settings on uninstall.
+
 ## v0.2.1 (2026-12-22)
 
 - Improved leg and character animation fluidity: fixed the missing-`T` keyframe

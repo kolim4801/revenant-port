@@ -286,14 +286,25 @@ add_executable(test_vfx test_vfx.c)
 target_link_libraries(test_vfx PRIVATE rvn_render rvn_sim rvn_fmt rvn_vfs rvn_core m)
 add_test(NAME vfx_gate COMMAND test_vfx)
 
+add_executable(test_boss test_boss.c)
+target_link_libraries(test_boss PRIVATE rvn_sim rvn_fmt rvn_vfs rvn_core m)
+add_test(NAME boss_gate COMMAND test_boss)
+
+add_executable(test_smoothness test_smoothness.c)
+target_link_libraries(test_smoothness PRIVATE rvn_render rvn_audio rvn_sim rvn_platform rvn_fmt rvn_vfs rvn_core m)
+add_test(NAME smoothness_gate COMMAND test_smoothness)
+add_executable(test_ai_script_parity test_ai_script_parity.c)
+target_link_libraries(test_ai_script_parity PRIVATE rvn_ui rvn_render rvn_sim rvn_ai rvn_platform rvn_fmt rvn_vfs rvn_core m)
+add_test(NAME ai_script_parity_gate COMMAND test_ai_script_parity)
+
 # Cross-ctest (L0-7): tests that execute HOST tools (sh scripts, cmake -P)
 # must not go through CMAKE_CROSSCOMPILING_EMULATOR — only target binaries
 # run under qemu-aarch64; /bin/sh and the cmake binary are x86_64 here.
 if(CMAKE_CROSSCOMPILING)
-  set_property(TARGET test_walkmap test_sprite test_nav test_ui test_combat test_coop test_editor
+  set_property(TARGET test_boss test_walkmap test_sprite test_nav test_ui test_combat test_coop test_editor
     test_perf_budget test_vfx test_spell test_item test_ai test_script test_persist test_screen test_campaign
     test_audio test_smk test_present_parity test_actor3d test_mp test_endless_core test_endless_dungeon
-    test_endless_endgame test_runtime_live
+    test_endless_endgame test_runtime_live test_smoothness test_ai_script_parity
     PROPERTY CROSSCOMPILING_EMULATOR
     "${CMAKE_CROSSCOMPILING_EMULATOR}")
   foreach(t no_cxx check_clean perf_budgets_documented)

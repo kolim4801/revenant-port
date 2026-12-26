@@ -1139,6 +1139,7 @@ static void i3d_triangle(const struct i3d_vertex *a, const struct i3d_vertex *b,
                           int light_mode, float *out_depth_px, int8_t *out_normals,
                           float scale, int32_t w, int32_t h)
 {
+  if (tex && (!tex->w || !tex->h)) return;
   float area = i3d_edge(a, b, c->x, c->y);
   if (!isfinite(area) || fabsf(area) < 0.000001f) return;
   float minx = fmaxf(0, floorf(fminf(a->x, fminf(b->x, c->x))));
@@ -1146,28 +1147,67 @@ static void i3d_triangle(const struct i3d_vertex *a, const struct i3d_vertex *b,
   float miny = fmaxf(0, floorf(fminf(a->y, fminf(b->y, c->y))));
   float maxy = fminf((float)(h - 1), ceilf(fmaxf(a->y, fmaxf(b->y, c->y))));
   if (minx > maxx || miny > maxy) return;
-  for (int32_t y = (int32_t)miny; y <= (int32_t)maxy; ++y) {
-    for (int32_t x = (int32_t)minx; x <= (int32_t)maxx; ++x) {
-      float aa = i3d_edge(b, c, (float)x + 0.5f, (float)y + 0.5f) / area;
-      float bb = i3d_edge(c, a, (float)x + 0.5f, (float)y + 0.5f) / area;
+  const float inv_area = 1.0f / area;
+  const float da_dx = (b->y - c->y) * inv_area;
+  const float da_dy = (c->x - b->x) * inv_area;
+  const float db_dx = (c->y - a->y) * inv_area;
+  const float db_dy = (a->x - c->x) * inv_area;
+  float aa_row = i3d_edge(b, c, minx + 0.5f, miny + 0.5f) * inv_area;
+  float bb_row = i3d_edge(c, a, minx + 0.5f, miny + 0.5f) * inv_area;
+  for (int32_t y = (int32_t)miny; y <= (int32_t)maxy; ++y, aa_row += da_dy, bb_row += db_dy) {
+    float aa = aa_row, bb = bb_row;
+    for (int32_t x = (int32_t)minx; x <= (int32_t)maxx; ++x, aa += da_dx, bb += db_dx) {
       float cc = 1.0f - aa - bb;
       if (aa < 0 || bb < 0 || cc < 0) continue;
       float z = aa*a->z + bb*b->z + cc*c->z;
       size_t at = (size_t)y * w + x;
       if (z <= depth[at]) continue;
-      const uint8_t white[4] = {255, 255, 255, 255};
-      const uint8_t *sample = white;
+      uint8_t rgb[3] = {255u, 255u, 255u};
       if (tex) {
         float u = aa*a->u + bb*b->u + cc*c->u;
         float v = aa*a->v + bb*b->v + cc*c->v;
         if (!isfinite(u) || !isfinite(v)) continue;
-        uint32_t tx = (uint32_t)((u - floorf(u)) * tex->w);
-        uint32_t ty = (uint32_t)((v - floorf(v)) * tex->h);
-        if (tx >= tex->w) tx = 0;
-        if (ty >= tex->h) ty = 0;
-        sample = tex->rgba + ((size_t)ty * tex->w + tx) * 4u;
+        const float fu = (u - floorf(u)) * (float)tex->w - 0.5f;
+        const float fv = (v - floorf(v)) * (float)tex->h - 0.5f;
+        const int32_t ix0 = (int32_t)floorf(fu);
+        const int32_t iy0 = (int32_t)floorf(fv);
+        const uint32_t fx = (uint32_t)fminf(256.0f,
+          fmaxf(0.0f, (fu - (float)ix0) * 256.0f + 0.5f));
+        const uint32_t fy = (uint32_t)fminf(256.0f,
+          fmaxf(0.0f, (fv - (float)iy0) * 256.0f + 0.5f));
+        const uint32_t x0 = ix0 < 0 ? tex->w - 1u :
+          ((uint32_t)ix0 < tex->w ? (uint32_t)ix0 : 0u);
+        const uint32_t y0 = iy0 < 0 ? tex->h - 1u :
+          ((uint32_t)iy0 < tex->h ? (uint32_t)iy0 : 0u);
+        const uint32_t x1 = x0 + 1u < tex->w ? x0 + 1u : 0u;
+        const uint32_t y1 = y0 + 1u < tex->h ? y0 + 1u : 0u;
+        const uint32_t w00 = (256u - fx) * (256u - fy);
+        const uint32_t w10 = fx * (256u - fy);
+        const uint32_t w01 = (256u - fx) * fy;
+        const uint32_t w11 = fx * fy;
+        const uint8_t *p00 = tex->rgba + ((size_t)y0 * tex->w + x0) * 4u;
+        const uint8_t *p10 = tex->rgba + ((size_t)y0 * tex->w + x1) * 4u;
+        const uint8_t *p01 = tex->rgba + ((size_t)y1 * tex->w + x0) * 4u;
+        const uint8_t *p11 = tex->rgba + ((size_t)y1 * tex->w + x1) * 4u;
+        if ((p00[3] & p10[3] & p01[3] & p11[3]) == 255u) {
+          for (unsigned k = 0; k < 3u; ++k)
+            rgb[k] = (uint8_t)((w00*p00[k] + w10*p10[k] +
+                                w01*p01[k] + w11*p11[k] + 32768u) >> 16);
+        } else {
+          const uint32_t wa00 = w00 * p00[3], wa10 = w10 * p10[3];
+          const uint32_t wa01 = w01 * p01[3], wa11 = w11 * p11[3];
+          const uint32_t wa_sum = wa00 + wa10 + wa01 + wa11;
+          const uint32_t a_out = (wa_sum + 32768u) >> 16;
+          if (a_out < 128u) continue;
+          for (unsigned k = 0; k < 3u; ++k) {
+            const uint64_t premul = (uint64_t)wa00*p00[k] + (uint64_t)wa10*p10[k] +
+                                    (uint64_t)wa01*p01[k] + (uint64_t)wa11*p11[k];
+            const uint32_t ch = (uint32_t)((premul + wa_sum / 2u) / wa_sum);
+            rgb[k] = (uint8_t)(ch <= 255u ? ch : 255u);
+          }
+        }
       }
-      if (sample[3] < 128u || (!tex && color[3] < 0.5f)) continue;
+      if (!tex && color[3] < 0.5f) continue;
       float nx = aa*a->nx + bb*b->nx + cc*c->nx;
       float ny = aa*a->ny + bb*b->ny + cc*c->ny;
       float nz = aa*a->nz + bb*b->nz + cc*c->nz;
@@ -1177,15 +1217,26 @@ static void i3d_triangle(const struct i3d_vertex *a, const struct i3d_vertex *b,
                                   (norm * 0.997496867f)) : 0;
       /* Clamp surface shading below 1.0 so world lighting does not blow out skin highlights. */
       float shade = fminf(1.0f, 0.28f + 0.72f * dot);
-      if (light_mode == RVN_I3D_LIGHT_UNLIT_ALBEDO) {
+      if (light_mode == RVN_I3D_LIGHT_UNLIT_ALBEDO)
         shade = 0.88f + 0.12f * fmaxf(0.0f, dot);
-      } else if (light_mode == RVN_I3D_LIGHT_PAPERDOLL) {
-        const float key = norm > 0 ? (-0.58f*nx + 0.42f*ny + 0.698f*nz) / norm : 0;
-        const float kdot = fmaxf(0.0f, key);
-        shade = fminf(0.84f, 0.22f + 0.56f * powf(kdot, 1.15f));
+      float shade_rgb[3] = {shade, shade, shade};
+      if (light_mode == RVN_I3D_LIGHT_PAPERDOLL) {
+        const float vx = norm > 0 ? nx / norm : 0.0f;
+        const float vy = norm > 0 ? ny / norm : 0.0f;
+        const float vz = norm > 0 ? nz / norm : 0.0f;
+        const float kdot = fmaxf(0.0f, -0.58f*vx + 0.42f*vy + 0.698f*vz);
+        const float fdot = fmaxf(0.0f, 0.684f*vx - 0.435f*vy + 0.560f*vz);
+        /* Half vector for the key light and the +Z view direction. */
+        const float nh = fmaxf(0.0f, -0.31473417f*vx + 0.22791095f*vy + 0.92141142f*vz);
+        const float nh2 = nh * nh;
+        const float nh4 = nh2 * nh2;
+        const float spec = nh4 * nh4 * 0.22f;
+        shade_rgb[0] = fminf(0.90f, 0.21f + 0.55f * kdot + 0.06f * fdot + spec * 0.74f);
+        shade_rgb[1] = fminf(0.83f, 0.18f + 0.47f * kdot + 0.06f * fdot + spec * 0.64f);
+        shade_rgb[2] = fminf(0.72f, 0.14f + 0.34f * kdot + 0.07f * fdot + spec * 0.45f);
       }
       for (unsigned k = 0; k < 3; ++k) {
-        float value = (float)sample[k] * (tex ? 1.0f : color[k]) * shade;
+        float value = (float)rgb[k] * (tex ? 1.0f : color[k]) * shade_rgb[k];
         rgba[at * 4u + k] = (uint8_t)fminf(255, fmaxf(0, value));
       }
       rgba[at * 4u + 3] = 255u;
@@ -1281,6 +1332,21 @@ int rvn_cgsr_i3d_object_name(const struct rvn_cgsr *c, uint32_t idx, char *buf, 
   memcpy(buf, name, len);
   buf[len] = 0;
   return 1;
+}
+
+int rvn_cgsr_i3d_find_object(const struct rvn_cgsr *c, const char *name_ci, uint32_t *out_idx)
+{
+  if (!name_ci || !out_idx) return 0;
+  uint32_t oc = rvn_cgsr_i3d_object_count(c);
+  for (uint32_t i = 0; i < oc; ++i) {
+    char name[36];
+    if (!rvn_cgsr_i3d_object_name(c, i, name, sizeof name)) return 0;
+    if (ascii_equal(name, name_ci)) {
+      *out_idx = i;
+      return 1;
+    }
+  }
+  return 0;
 }
 
 uint32_t rvn_cgsr_i3d_object_flags(const struct rvn_cgsr *c, uint32_t idx)
@@ -1670,12 +1736,61 @@ enum rvn_cgsr_err rvn_cgsr_i3d_eval_trs(const struct rvn_cgsr *c,
   return RVN_CGSR_OK;
 }
 
+enum {
+  I3D_OBJ_STACK_CAP = 64,
+  I3D_TEX_STACK_CAP = 16,
+  I3D_VERT_STACK_CAP = 1024,
+  I3D_TRI_STACK_CAP = 2048
+};
+
+int rvn_cgsr_i3d_bone_matrix(const struct rvn_cgsr_i3d_trs *bones,
+  uint32_t bone_count, uint32_t bone_idx, float out_mat[16])
+{
+  uint32_t path_stk[I3D_OBJ_STACK_CAP];
+  if (!bones || !out_mat || bone_idx >= bone_count ||
+      SIZE_MAX / bone_count < sizeof *path_stk) return 0;
+  uint32_t *path = bone_count <= I3D_OBJ_STACK_CAP ? path_stk :
+    malloc((size_t)bone_count * sizeof *path);
+  if (!path) return 0;
+  int ok = 0;
+  uint32_t n = 0, at = bone_idx;
+  const struct rvn_cgsr_i3d_trs *bone;
+  for (;;) {
+    if (n == bone_count) goto done;
+    bone = &bones[at];
+    for (unsigned k = 0; k < 3; ++k)
+      if (!isfinite(bone->t[k]) || !isfinite(bone->r[k]) ||
+          !isfinite(bone->s[k])) goto done;
+    path[n++] = at;
+    if (bone->parent < 0) break;
+    if (bone->parent >= bone_count) goto done;
+    at = (uint32_t)bone->parent;
+  }
+
+  struct i3d_matrix world = i3d_trs_to_matrix(bone->t, bone->r, bone->s);
+  --n;
+  while (n) {
+    bone = &bones[path[--n]];
+    world = i3d_multiply(world, i3d_trs_to_matrix(bone->t, bone->r, bone->s));
+  }
+  for (unsigned k = 0; k < 12; ++k)
+    if (!isfinite(world.a[k])) goto done;
+  memcpy(out_mat, world.a, sizeof world.a);
+  out_mat[12] = out_mat[13] = out_mat[14] = 0.0f;
+  out_mat[15] = 1.0f;
+  ok = 1;
+done:
+  if (path != path_stk) free(path);
+  return ok;
+}
+
 static enum rvn_cgsr_err i3d_build_fx_verts(
   const struct rvn_cgsr *c, const struct rvn_cgsr_i3d_trs *bones,
   uint32_t state_index, uint32_t anim_frames, uint32_t frame_index,
   float yaw, float scale_mul, int clamp, uint64_t hidden_obj_mask,
   int billboard_camera, int legacy, struct i3d_legacy_layout *lay_out,
-  struct i3d_object **out_objs, struct i3d_vertex **out_verts,
+  struct i3d_object *obj_stk, uint32_t *path_stk, size_t obj_cap,
+  struct i3d_vertex *vert_stk, size_t vert_cap, struct i3d_vertex **out_verts,
   uint32_t *out_oc, uint32_t *out_vc, uint32_t *out_fc, uint32_t *out_mc,
   uint32_t *out_tc, float *out_scale,
   int32_t w, int32_t h, int32_t regx, int32_t regy)
@@ -1705,19 +1820,17 @@ static enum rvn_cgsr_err i3d_build_fx_verts(
       return RVN_CGSR_ERR_FORMAT;
   }
 
-  struct i3d_object *objects = calloc(oc, sizeof *objects);
-  struct i3d_vertex *verts = calloc(vc ? vc : 1u, sizeof *verts);
-  uint32_t *path = calloc(oc, sizeof *path);
-  if (!objects || !verts || !path) {
-    free(objects); free(verts); free(path);
-    return RVN_CGSR_ERR_OOM;
-  }
+  struct i3d_object *objects = oc <= obj_cap ? obj_stk : calloc(oc, sizeof *objects);
+  struct i3d_vertex *verts = vc <= vert_cap ? vert_stk : calloc(vc, sizeof *verts);
+  uint32_t *path = oc <= obj_cap ? path_stk : calloc(oc, sizeof *path);
+  enum rvn_cgsr_err err = RVN_CGSR_ERR_OOM;
+  if (!objects || !verts || !path) goto done;
+  if (objects == obj_stk) memset(objects, 0, oc * sizeof *objects);
+  if (verts == vert_stk) memset(verts, 0, vc * sizeof *verts);
+  if (path == path_stk) memset(path, 0, oc * sizeof *path);
+  err = RVN_CGSR_ERR_FORMAT;
   if (!i3d_eval_world_matrices(c, bones, state_index, anim_frames, frame_index,
-                               objects, oc, path)) {
-    free(objects); free(verts); free(path);
-    return RVN_CGSR_ERR_FORMAT;
-  }
-  free(path);
+                               objects, oc, path)) goto done;
 
   float cosine = cosf(yaw), sine = sinf(yaw);
   float scale = (scale_mul > 0 ? scale_mul : 1.0f) * 1.41421356f;
@@ -1726,10 +1839,7 @@ static enum rvn_cgsr_err i3d_build_fx_verts(
                             : le16(base + oo + (uint64_t)i * 48u + 34u);
     uint32_t count = legacy ? le16(base + oo + 0x900u + (uint64_t)i * 2u)
                             : le32(base + oo + (uint64_t)i * 48u + 36u);
-    if (start > vc || count > vc - start) {
-      free(objects); free(verts);
-      return RVN_CGSR_ERR_FORMAT;
-    }
+    if (start > vc || count > vc - start) goto done;
     const float *m = objects[i].world.a;
     uint32_t oflags = rvn_cgsr_i3d_object_flags(c, i);
     int hidden = ((oflags & RVN_I3D_OBJ_HIDDEN) != 0u) ||
@@ -1742,10 +1852,7 @@ static enum rvn_cgsr_err i3d_build_fx_verts(
       for (uint32_t j = start; j < start + count; ++j) {
         const uint8_t *p = base + vo + (uint64_t)j * 32u;
         float vx = i3d_float(p), vy = i3d_float(p + 4u), vz = i3d_float(p + 8u);
-        if (!isfinite(vx) || !isfinite(vy) || !isfinite(vz)) {
-          free(objects); free(verts);
-          return RVN_CGSR_ERR_FORMAT;
-        }
+        if (!isfinite(vx) || !isfinite(vy) || !isfinite(vz)) goto done;
         if (vx < min_x) min_x = vx;
         if (vx > max_x) max_x = vx;
         if (vy < min_y) min_y = vy;
@@ -1766,10 +1873,7 @@ static enum rvn_cgsr_err i3d_build_fx_verts(
       float input[8];
       for (unsigned k = 0; k < 8u; ++k) {
         input[k] = i3d_float(p + k * 4u);
-        if (!isfinite(input[k])) {
-          free(objects); free(verts);
-          return RVN_CGSR_ERR_FORMAT;
-        }
+        if (!isfinite(input[k])) goto done;
       }
       struct i3d_vertex *v = &verts[j];
       if (is_xz_bb) {
@@ -1804,10 +1908,7 @@ static enum rvn_cgsr_err i3d_build_fx_verts(
       v->u = input[6];
       v->v = input[7];
       if (!isfinite(v->x) || !isfinite(v->y) || !isfinite(v->z) ||
-          !isfinite(v->nx) || !isfinite(v->ny) || !isfinite(v->nz)) {
-        free(objects); free(verts);
-        return RVN_CGSR_ERR_FORMAT;
-      }
+          !isfinite(v->nx) || !isfinite(v->ny) || !isfinite(v->nz)) goto done;
       if (!clamp || hidden) continue;
       if (v->x > 0) scale = fminf(scale, ((float)w - 2 - (float)regx) / v->x);
       if (v->x < 0) scale = fminf(scale, (1 - (float)regx) / v->x);
@@ -1816,7 +1917,6 @@ static enum rvn_cgsr_err i3d_build_fx_verts(
     }
   }
   scale = fmaxf(0.0f, scale);
-  *out_objs = objects;
   *out_verts = verts;
   *out_oc = oc;
   *out_vc = vc;
@@ -1824,7 +1924,12 @@ static enum rvn_cgsr_err i3d_build_fx_verts(
   *out_mc = mc;
   *out_tc = tc;
   *out_scale = scale;
-  return RVN_CGSR_OK;
+  err = RVN_CGSR_OK;
+done:
+  if (path != path_stk) free(path);
+  if (objects != obj_stk) free(objects);
+  if (err != RVN_CGSR_OK && verts != vert_stk) free(verts);
+  return err;
 }
 
 static int i3d_blend_is_additive(enum rvn_i3d_blend_mode blend)
@@ -1866,11 +1971,32 @@ static float a_eff_clamp(float v)
   return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
+/* Rounded additive curve: 255 * powf(idx / 255.0f, 1.12f) * 0.94f. */
+static const uint8_t k_i3d_add_lut[256] = {
+    0,   0,   0,   0,   0,   3,   4,   4,   5,   6,   6,   7,   8,   9,   9,  10,
+   11,  12,  12,  13,  14,  15,  15,  16,  17,  18,  19,  19,  20,  21,  22,  23,
+   23,  24,  25,  26,  27,  28,  28,  29,  30,  31,  32,  33,  33,  34,  35,  36,
+   37,  38,  39,  40,  40,  41,  42,  43,  44,  45,  46,  47,  47,  48,  49,  50,
+   51,  52,  53,  54,  55,  55,  56,  57,  58,  59,  60,  61,  62,  63,  64,  65,
+   65,  66,  67,  68,  69,  70,  71,  72,  73,  74,  75,  76,  77,  77,  78,  79,
+   80,  81,  82,  83,  84,  85,  86,  87,  88,  89,  90,  91,  92,  93,  93,  94,
+   95,  96,  97,  98,  99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+  111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 121, 122, 123, 124, 125,
+  126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
+  142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157,
+  158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173,
+  174, 175, 176, 177, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190,
+  191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206,
+  207, 208, 209, 210, 211, 212, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+  224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 237, 238, 239, 240,
+};
+
 static void i3d_triangle_fx(const struct i3d_vertex *a, const struct i3d_vertex *b,
                             const struct i3d_vertex *c, const float color[4],
                             const float scroll_uv[2], const struct i3d_texture *tex,
                             const float uv_rect[4], int tex_has_alpha,
                             enum rvn_i3d_blend_mode blend, uint32_t obj_flags,
+                            const uint8_t add_lut[256],
                             uint8_t *rgba, float *depth, float *out_depth_px,
                             float scale, int32_t w, int32_t h)
 {
@@ -1881,7 +2007,7 @@ static void i3d_triangle_fx(const struct i3d_vertex *a, const struct i3d_vertex 
   float miny = fmaxf(0, floorf(fminf(a->y, fminf(b->y, c->y))));
   float maxy = fminf((float)(h - 1), ceilf(fmaxf(a->y, fmaxf(b->y, c->y))));
   if (minx > maxx || miny > maxy) return;
-  const int additive = i3d_blend_is_additive(blend);
+  const int additive = add_lut != NULL;
   const int alpha_mode = i3d_blend_is_alpha(blend);
   const int unlit = (blend == RVN_I3D_BLEND_LITADD || blend == RVN_I3D_BLEND_LITADDZ ||
                      blend == RVN_I3D_BLEND_LITALPHA || blend == RVN_I3D_BLEND_LITALPHAZ ||
@@ -1891,10 +2017,16 @@ static void i3d_triangle_fx(const struct i3d_vertex *a, const struct i3d_vertex 
   const float su = scroll_uv ? scroll_uv[0] : 0.0f;
   const float sv = scroll_uv ? scroll_uv[1] : 0.0f;
 
-  for (int32_t y = (int32_t)miny; y <= (int32_t)maxy; ++y) {
-    for (int32_t x = (int32_t)minx; x <= (int32_t)maxx; ++x) {
-      float aa = i3d_edge(b, c, (float)x + 0.5f, (float)y + 0.5f) / area;
-      float bb = i3d_edge(c, a, (float)x + 0.5f, (float)y + 0.5f) / area;
+  const float inv_area = 1.0f / area;
+  const float da_dx = (b->y - c->y) * inv_area;
+  const float da_dy = (c->x - b->x) * inv_area;
+  const float db_dx = (c->y - a->y) * inv_area;
+  const float db_dy = (a->x - c->x) * inv_area;
+  float aa_row = i3d_edge(b, c, minx + 0.5f, miny + 0.5f) * inv_area;
+  float bb_row = i3d_edge(c, a, minx + 0.5f, miny + 0.5f) * inv_area;
+  for (int32_t y = (int32_t)miny; y <= (int32_t)maxy; ++y, aa_row += da_dy, bb_row += db_dy) {
+    float aa = aa_row, bb = bb_row;
+    for (int32_t x = (int32_t)minx; x <= (int32_t)maxx; ++x, aa += da_dx, bb += db_dx) {
       float cc = 1.0f - aa - bb;
       if (aa < 0 || bb < 0 || cc < 0) continue;
       float z = aa * a->z + bb * b->z + cc * c->z;
@@ -2002,14 +2134,7 @@ static void i3d_triangle_fx(const struct i3d_vertex *a, const struct i3d_vertex 
         if (blend == RVN_I3D_BLEND_ALPHAADD || (additive && tex && tex_has_alpha)) v *= a_norm;
         if (v > 255.0f) v = 255.0f;
         if (v < 0.0f) v = 0.0f;
-        if (additive) {
-          if (v < 5.0f) {
-            v = 0.0f;
-          } else {
-            const float norm = v * (1.0f / 255.0f);
-            v = 255.0f * powf(norm, 1.12f) * 0.94f;
-          }
-        }
+        if (additive) v = v < 5.0f ? 0.0f : add_lut[(unsigned)(v + 0.5f)];
         src_rgb[k] = v;
         if ((unsigned)(v + 0.5f) > max_src) max_src = (unsigned)(v + 0.5f);
       }
@@ -2051,7 +2176,8 @@ static enum rvn_cgsr_err i3d_pose_raster(const struct rvn_cgsr *c,
   uint64_t hidden_obj_mask,
   const struct rvn_cgsr_i3d_tex_bank *tex_opt, float *scratch_depth,
   uint8_t *rgba, int light_mode, float *out_depth_px, int8_t *out_normals,
-  int32_t w, int32_t h, int32_t regx, int32_t regy)
+  int32_t w, int32_t h, int32_t regx, int32_t regy,
+  const float *attach_mat_opt, int preserve_target)
 {
   const uint8_t *base = c->raw + c->data_base;
   size_t len = c->data_size;
@@ -2065,14 +2191,22 @@ static enum rvn_cgsr_err i3d_pose_raster(const struct rvn_cgsr *c,
   if (!oc || !i3d_range(len, vo, vc, 32) || !i3d_range(len, fo, fc, 6) ||
       !i3d_range(len, mo, mc, 80) || !i3d_range(len, to, tc, 120) ||
       !i3d_range(len, oo, oc, 48)) return RVN_CGSR_ERR_FORMAT;
-  struct i3d_object *objects = calloc(oc, sizeof *objects);
-  struct i3d_texture *textures = calloc(tc ? tc : 1u, sizeof *textures);
-  struct i3d_vertex *verts = calloc(vc ? vc : 1u, sizeof *verts);
-  uint32_t *path = calloc(oc, sizeof *path);
+  struct i3d_object obj_stk[I3D_OBJ_STACK_CAP];
+  struct i3d_texture tex_stk[I3D_TEX_STACK_CAP];
+  struct i3d_vertex vert_stk[I3D_VERT_STACK_CAP];
+  uint32_t path_stk[I3D_OBJ_STACK_CAP];
+  struct i3d_object *objects = oc <= I3D_OBJ_STACK_CAP ? obj_stk : calloc(oc, sizeof *objects);
+  struct i3d_texture *textures = tc <= I3D_TEX_STACK_CAP ? tex_stk : calloc(tc, sizeof *textures);
+  struct i3d_vertex *verts = vc <= I3D_VERT_STACK_CAP ? vert_stk : calloc(vc, sizeof *verts);
+  uint32_t *path = oc <= I3D_OBJ_STACK_CAP ? path_stk : calloc(oc, sizeof *path);
   float *depth = scratch_depth ? scratch_depth : malloc((size_t)w * h * sizeof *depth);
   struct rvn_cgsr_i3d_tex_bank owned = {0};
   enum rvn_cgsr_err err = RVN_CGSR_ERR_OOM;
   if (!objects || !textures || !verts || !path || !depth) goto done;
+  if (objects == obj_stk) memset(objects, 0, oc * sizeof *objects);
+  if (textures == tex_stk) memset(textures, 0, tc * sizeof *textures);
+  if (verts == vert_stk) memset(verts, 0, vc * sizeof *verts);
+  if (path == path_stk) memset(path, 0, oc * sizeof *path);
   err = tex_opt ? RVN_CGSR_OK : rvn_cgsr_i3d_tex_bank_decode(c, &owned);
   if (err != RVN_CGSR_OK) goto done;
   const struct rvn_cgsr_i3d_tex_bank *bank = tex_opt ? tex_opt : &owned;
@@ -2133,6 +2267,12 @@ static enum rvn_cgsr_err i3d_pose_raster(const struct rvn_cgsr *c,
       o->mark = 2;
     }
   }
+  if (attach_mat_opt) {
+    struct i3d_matrix attach;
+    memcpy(attach.a, attach_mat_opt, sizeof attach.a);
+    for (uint32_t i = 0; i < oc; ++i)
+      objects[i].world = i3d_multiply(attach, objects[i].world);
+  }
   float cosine = cosf(yaw), sine = sinf(yaw);
   float scale = (scale_mul > 0 ? scale_mul : 1.0f) * 1.41421356f;
   for (uint32_t i = 0; i < oc; ++i) {
@@ -2179,12 +2319,14 @@ static enum rvn_cgsr_err i3d_pose_raster(const struct rvn_cgsr *c,
     verts[i].x = (float)regx + verts[i].x * scale;
     verts[i].y = (float)regy + verts[i].y * scale;
   }
-  memset(rgba, 0, (size_t)w * h * 4u);
-  for (size_t i = 0; i < (size_t)w * h; ++i) {
-    depth[i] = -FLT_MAX;
-    if (out_depth_px) out_depth_px[i] = 1e30f;
+  if (!preserve_target) {
+    memset(rgba, 0, (size_t)w * h * 4u);
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+      depth[i] = -FLT_MAX;
+      if (out_depth_px) out_depth_px[i] = 1e30f;
+    }
+    if (out_normals) memset(out_normals, 0, (size_t)w * h * 3u);
   }
-  if (out_normals) memset(out_normals, 0, (size_t)w * h * 3u);
   for (uint32_t i = 0; i < oc; ++i) {
     if (i < 64u && (hidden_obj_mask & (UINT64_C(1) << i))) continue;
     uint64_t ob = oo + (uint64_t)i * 48u;
@@ -2217,10 +2359,10 @@ static enum rvn_cgsr_err i3d_pose_raster(const struct rvn_cgsr *c,
 done:
   rvn_cgsr_i3d_tex_bank_free(&owned);
   if (!scratch_depth) free(depth);
-  free(path);
-  free(verts);
-  free(textures);
-  free(objects);
+  if (path != path_stk) free(path);
+  if (verts != vert_stk) free(verts);
+  if (textures != tex_stk) free(textures);
+  if (objects != obj_stk) free(objects);
   return err;
 }
 
@@ -2259,7 +2401,26 @@ enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_gbuf(const struct rvn_cgsr *c,
   if (bone_count < le32(c->raw + c->data_base + 44)) return RVN_CGSR_ERR_LIMIT;
   return i3d_pose_raster(c, 0, 0, 0, bones, yaw_rad, scale_mul,
     clamp_to_bounds, hidden_obj_mask, tex_opt, scratch_depth, dst_rgba,
-    light_mode, out_depth_px, out_normals, w, h, regx, regy);
+    light_mode, out_depth_px, out_normals, w, h, regx, regy, NULL, 0);
+}
+
+enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_attach(const struct rvn_cgsr *c,
+  const struct rvn_cgsr_i3d_trs *bones, uint32_t bone_count,
+  const float attach_mat[16], float yaw_rad, float scale_mul,
+  const struct rvn_cgsr_i3d_tex_bank *tex_opt, int light_mode,
+  uint8_t *dst_rgba, float *out_depth_px, int8_t *out_normals,
+  float *shared_depth, int32_t w, int32_t h, int32_t regx, int32_t regy)
+{
+  if (!attach_mat || !shared_depth || !i3d_valid(c) || !bones || !dst_rgba ||
+      !isfinite(yaw_rad) || !isfinite(scale_mul) || w <= 0 || h <= 0 ||
+      (size_t)w > SIZE_MAX / (size_t)h / 4u ||
+      (size_t)w > SIZE_MAX / (size_t)h / sizeof(float)) return RVN_CGSR_ERR_ARG;
+  for (unsigned k = 0; k < 16; ++k)
+    if (!isfinite(attach_mat[k])) return RVN_CGSR_ERR_ARG;
+  if (bone_count < le32(c->raw + c->data_base + 44)) return RVN_CGSR_ERR_LIMIT;
+  return i3d_pose_raster(c, 0, 0, 0, bones, yaw_rad, scale_mul, 0, 0u,
+    tex_opt, shared_depth, dst_rgba, light_mode, out_depth_px, out_normals,
+    w, h, regx, regy, attach_mat, 1);
 }
 
 enum rvn_cgsr_err rvn_cgsr_i3d_measure_trs(const struct rvn_cgsr *c,
@@ -2275,12 +2436,15 @@ enum rvn_cgsr_err rvn_cgsr_i3d_measure_trs(const struct rvn_cgsr *c,
   const uint8_t *base = c->raw + c->data_base;
   int legacy = (c->kind == RVN_CGSR_KIND_EFFECT3D);
   struct i3d_legacy_layout lay = {0};
-  struct i3d_object *objects = NULL;
+  struct i3d_object obj_stk[I3D_OBJ_STACK_CAP];
+  struct i3d_vertex vert_stk[I3D_VERT_STACK_CAP];
+  uint32_t path_stk[I3D_OBJ_STACK_CAP];
   struct i3d_vertex *verts = NULL;
   uint32_t oc = 0, vc = 0, fc = 0, mc = 0, tc = 0;
   float scale = 1.0f;
   enum rvn_cgsr_err err = i3d_build_fx_verts(c, bones, 0u, 0u, 0u, yaw_rad, scale_mul, 0,
-    hidden_obj_mask, billboard_camera, legacy, &lay, &objects, &verts,
+    hidden_obj_mask, billboard_camera, legacy, &lay,
+    obj_stk, path_stk, I3D_OBJ_STACK_CAP, vert_stk, I3D_VERT_STACK_CAP, &verts,
     &oc, &vc, &fc, &mc, &tc, &scale, 1, 1, 0, 0);
   if (err != RVN_CGSR_OK) return err;
 
@@ -2309,8 +2473,7 @@ enum rvn_cgsr_err rvn_cgsr_i3d_measure_trs(const struct rvn_cgsr *c,
       any = 1;
     }
   }
-  free(objects);
-  free(verts);
+  if (verts != vert_stk) free(verts);
   if (!any || nonfinite) {
     *out_min_x = *out_min_y = -8;
     *out_max_x = *out_max_y = 8;
@@ -2346,7 +2509,11 @@ enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_fx(const struct rvn_cgsr *c,
   size_t len = c->data_size;
   int legacy = (c->kind == RVN_CGSR_KIND_EFFECT3D);
   struct i3d_legacy_layout lay = {0};
-  struct i3d_object *objects = NULL;
+  struct i3d_object obj_stk[I3D_OBJ_STACK_CAP];
+  struct i3d_texture tex_stk[I3D_TEX_STACK_CAP];
+  struct i3d_vertex vert_stk[I3D_VERT_STACK_CAP];
+  uint32_t path_stk[I3D_OBJ_STACK_CAP];
+  struct i3d_fx_tri tri_stk[I3D_TRI_STACK_CAP];
   struct i3d_vertex *verts = NULL;
   uint32_t oc = 0, vc = 0, fc = 0, mc = 0, tc = 0;
   float scale = 1.0f;
@@ -2354,15 +2521,17 @@ enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_fx(const struct rvn_cgsr *c,
   int bb = fx_opt ? fx_opt->billboard_camera : 0;
 
   enum rvn_cgsr_err err = i3d_build_fx_verts(c, bones, 0u, 0u, 0u, yaw_rad, scale_mul,
-    clamp_to_bounds, hidden, bb, legacy, &lay, &objects, &verts,
+    clamp_to_bounds, hidden, bb, legacy, &lay,
+    obj_stk, path_stk, I3D_OBJ_STACK_CAP, vert_stk, I3D_VERT_STACK_CAP, &verts,
     &oc, &vc, &fc, &mc, &tc, &scale, w, h, regx, regy);
   if (err != RVN_CGSR_OK) return err;
 
-  struct i3d_texture *textures = calloc(tc ? tc : 1u, sizeof *textures);
+  struct i3d_texture *textures = tc <= I3D_TEX_STACK_CAP ? tex_stk : calloc(tc, sizeof *textures);
   float *depth = scratch_depth ? scratch_depth : malloc((size_t)w * h * sizeof *depth);
   struct rvn_cgsr_i3d_tex_bank owned = {0};
   struct i3d_fx_tri *tris = NULL;
   if (!textures || !depth) { err = RVN_CGSR_ERR_OOM; goto done; }
+  if (textures == tex_stk) memset(textures, 0, tc * sizeof *textures);
 
   err = tex_opt ? RVN_CGSR_OK : rvn_cgsr_i3d_tex_bank_decode(c, &owned);
   if (err != RVN_CGSR_OK) goto done;
@@ -2387,11 +2556,12 @@ enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_fx(const struct rvn_cgsr *c,
 
   enum rvn_i3d_blend_mode blend = fx_opt ? fx_opt->blend :
       rvn_cgsr_i3d_default_blend(c, bank, 0u);
+  const uint8_t *add_lut = i3d_blend_is_additive(blend) ? k_i3d_add_lut : NULL;
   uint64_t fo = legacy ? lay.fo : 24u + (uint64_t)le32(base + 24u);
   uint64_t mo = legacy ? lay.mo : 32u + (uint64_t)le32(base + 32u);
   uint64_t oo = legacy ? lay.ob : 48u + (uint64_t)le32(base + 48u);
 
-  tris = calloc(fc ? fc : 1u, sizeof *tris);
+  tris = fc <= I3D_TRI_STACK_CAP ? tri_stk : calloc(fc, sizeof *tris);
   if (!tris) { err = RVN_CGSR_ERR_OOM; goto done; }
   uint32_t tri_n = 0;
   err = RVN_CGSR_ERR_FORMAT;
@@ -2463,16 +2633,15 @@ enum rvn_cgsr_err rvn_cgsr_i3d_raster_trs_fx(const struct rvn_cgsr *c,
     i3d_triangle_fx(&verts[t->va], &verts[t->vb], &verts[t->vc], color, suv,
                     t->tex_slot ? &textures[t->tex_slot - 1u] : NULL,
                     uv_rect, tex_has_alpha,
-                    blend, oflags, dst_rgba, depth, out_depth_px, scale, w, h);
+                    blend, oflags, add_lut, dst_rgba, depth, out_depth_px, scale, w, h);
   }
   err = RVN_CGSR_OK;
 done:
-  free(tris);
+  if (tris != tri_stk) free(tris);
   rvn_cgsr_i3d_tex_bank_free(&owned);
   if (!scratch_depth) free(depth);
-  free(verts);
-  free(textures);
-  free(objects);
+  if (verts != vert_stk) free(verts);
+  if (textures != tex_stk) free(textures);
   return err;
 }
 
@@ -2482,7 +2651,7 @@ static enum rvn_cgsr_err i3d_skeletal_raster(const struct rvn_cgsr *c,
 {
   return i3d_pose_raster(c, state_index, anim_frames, frame_index, NULL,
     (float)facing * (3.14159265358979323846f / 4.0f), 1, 1, 0u, NULL, NULL,
-    rgba, RVN_I3D_LIGHT_DEFAULT, NULL, NULL, w, h, regx, regy);
+    rgba, RVN_I3D_LIGHT_DEFAULT, NULL, NULL, w, h, regx, regy, NULL, 0);
 }
 
 static enum rvn_cgsr_err i3d_render(const struct rvn_cgsr *c,
@@ -2876,7 +3045,16 @@ static enum rvn_cgsr_err decode_bitmap16(const struct rvn_cgsr *c,
   if (b->data_size == pad_row * h) row_bytes = pad_row;
   else if (b->data_size != row_bytes * h) return RVN_CGSR_ERR_FORMAT;
 
-  int has_alpha = b->alpha_size >= (uint64_t)w * h;
+  const int has_alpha = !(b->flags & RVN_BM_ARGB4444) &&
+                        b->alpha_size >= (uint64_t)w * h;
+  /* Retail RVN_BM_15BIT stores alpha in [0..31], with optional 4-byte
+     row alignment (e.g. shadow_barrel.i2d). RVN_BM_16BIT stores raw 8-bit alpha. */
+  size_t alpha_row = (size_t)w;
+  const size_t alpha_pad = (alpha_row + 3u) & ~(size_t)3u;
+  if (has_alpha && b->alpha_size == alpha_pad * (size_t)h)
+    alpha_row = alpha_pad;
+  const int alpha_5bit = (b->flags & RVN_BM_15BIT) != 0u;
+  const uint8_t *alpha = has_alpha ? c->raw + b->alpha_off : NULL;
   for (uint32_t y = 0; y < h; ++y) {
     for (uint32_t x = 0; x < w; ++x) {
       size_t i = (size_t)y * w + x;
@@ -2889,8 +3067,14 @@ static enum rvn_cgsr_err decode_bitmap16(const struct rvn_cgsr *c,
         dst[3] = (uint8_t)((px >> 12) * 17u);
       } else {
         decode_rgb555(px, dst);
-        dst[3] = has_alpha ? c->raw[b->alpha_off + i] :
-          ((b->drawmode & 0x0100u) != 0u && px == (uint16_t)b->keycolor ? 0u : 255u);
+        if (has_alpha) {
+          const uint8_t a = alpha[(size_t)y * alpha_row + x];
+          dst[3] = alpha_5bit
+            ? (a >= 31u ? 255u : (uint8_t)(((uint32_t)a * 255u + 15u) / 31u))
+            : a;
+        } else {
+          dst[3] = (b->drawmode & 0x0100u) != 0u && px == (uint16_t)b->keycolor ? 0u : 255u;
+        }
       }
     }
   }

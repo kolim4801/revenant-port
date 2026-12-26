@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "ai/ai.h"
 #include "fmt/def.h"
+#include "sim/combat.h"
+#include "sim/walkmap.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -153,6 +156,48 @@ void rvn_ai_profile_defaults(struct rvn_ai_profile *p)
     };
 }
 
+void rvn_ai_profile_from_char_def(const struct rvn_char_def *def, struct rvn_ai_profile *out)
+{
+    rvn_ai_profile_defaults(out);
+    if (!def || !out)
+        return;
+
+    memcpy(out->name, def->name, sizeof out->name - 1);
+    out->sight_min = def->sight_min;
+    out->sight_max = def->sight_max;
+    out->sight_range = def->sight_range;
+    out->sight_angle = def->sight_angle;
+    out->hear_min = def->hear_min;
+    out->hear_max = def->hear_max;
+    out->hear_range = def->hear_range;
+    out->combat_range = def->combat_range;
+    out->max_attack_range = def->max_attack_range;
+    out->attack_freq_min = def->attack_freq_min;
+    out->attack_freq_max = def->attack_freq_max;
+    out->magic_freq_min = def->magic_freq_min;
+    out->magic_freq_max = def->magic_freq_max;
+    out->block_chance = def->block_chance;
+    out->block_min_ticks = def->block_min_ticks;
+    out->block_max_ticks = def->block_max_ticks;
+    if (def->retreat_at_hp > 0 && def->has_health && def->health > 0) {
+        int64_t pct = ((int64_t)def->retreat_at_hp * 100 + def->health / 2) / def->health;
+        out->retreat_at_pct = (int32_t)(pct < 1 ? 1 : pct > 100 ? 100 : pct);
+    } else if (def->retreat_at_hp > 0) {
+        out->retreat_at_pct = def->retreat_at_hp > 100 ? 100 : def->retreat_at_hp;
+    } else {
+        out->retreat_at_pct = 0;
+    }
+    out->retreat_for_ticks = def->retreat_for_ticks;
+    if (def->flags & RVN_CHARF_INFRAVISION)
+        out->flags |= RVN_AI_F_INFRAVISION;
+    if (def->flags & RVN_CHARF_LIGHTBLIND)
+        out->flags |= RVN_AI_F_LIGHTBLIND;
+    if (def->no_paralyze)
+        out->flags |= RVN_AI_F_NOPARALYZE;
+    if (def->magic_freq_max > 0 || (def->has_mana && def->mana > 0))
+        out->flags |= RVN_AI_F_HAS_MAGIC;
+}
+
 static int parse_def(const uint8_t *buf, size_t len, struct rvn_def *d)
 {
     rvn_def_init(d);
@@ -270,6 +315,201 @@ void rvn_ai_agent_init(struct rvn_ai_agent *a, const struct rvn_ai_profile *p,
 static int64_t abs_i64(int64_t v)
 {
     return v < 0 ? -v : v;
+}
+
+static int64_t floor_div_cell(int64_t v)
+{
+    return v >= 0 ? v / RVN_WALK_CELL_SIZE :
+        -((-v + RVN_WALK_CELL_SIZE - 1) / RVN_WALK_CELL_SIZE);
+}
+
+struct los_ray { int64_t x0, y0, z0, dx, dy, dz; };
+
+static int cell_blocked(const struct rvn_walkmap *wm, const struct los_ray *ray,
+                        int64_t cx, int64_t cy)
+{
+    const int64_t mx = cx * RVN_WALK_CELL_SIZE + RVN_WALK_CELL_SIZE / 2;
+    const int64_t my = cy * RVN_WALK_CELL_SIZE + RVN_WALK_CELL_SIZE / 2;
+    double t0 = 0.0, t1 = 1.0;
+    if (ray->dx != 0) {
+        double tx0 = ((double)(cx * RVN_WALK_CELL_SIZE) - (double)ray->x0) / (double)ray->dx;
+        double tx1 = ((double)((cx + 1) * RVN_WALK_CELL_SIZE) - (double)ray->x0) / (double)ray->dx;
+        if (tx0 > tx1) { double tmp = tx0; tx0 = tx1; tx1 = tmp; }
+        if (tx0 > t0) t0 = tx0;
+        if (tx1 < t1) t1 = tx1;
+    }
+    if (ray->dy != 0) {
+        double ty0 = ((double)(cy * RVN_WALK_CELL_SIZE) - (double)ray->y0) / (double)ray->dy;
+        double ty1 = ((double)((cy + 1) * RVN_WALK_CELL_SIZE) - (double)ray->y0) / (double)ray->dy;
+        if (ty0 > ty1) { double tmp = ty0; ty0 = ty1; ty1 = tmp; }
+        if (ty0 > t0) t0 = ty0;
+        if (ty1 < t1) t1 = ty1;
+    }
+    if (t1 < t0) t0 = t1 = 0.5 * (t0 + t1);
+    if (t0 < 0.0) t0 = 0.0;
+    if (t1 > 1.0) t1 = 1.0;
+    const double t_min = ray->dz >= 0 ? t0 : t1;
+    const double ray_z = (double)ray->z0 + (double)ray->dz * t_min;
+    const int16_t gz = rvn_walkmap_sample(wm, (int32_t)mx, (int32_t)my);
+    return gz == RVN_WALK_VOID || gz == RVN_WALK_BLOCKED || (double)gz > ray_z;
+}
+
+int rvn_ai_has_walkmap_los(const struct rvn_walkmap *wm,
+                           int32_t x0, int32_t y0, int32_t z0,
+                           int32_t x1, int32_t y1, int32_t z1)
+{
+    if (!wm)
+        return 1;
+
+    const int64_t cx0 = floor_div_cell(x0), cy0 = floor_div_cell(y0);
+    const int64_t cx1 = floor_div_cell(x1), cy1 = floor_div_cell(y1);
+    const int64_t dx = (int64_t)x1 - x0, dy = (int64_t)y1 - y0, dz = (int64_t)z1 - z0;
+    const struct los_ray ray = { x0, y0, z0, dx, dy, dz };
+    if (cell_blocked(wm, &ray, cx0, cy0))
+        return 0;
+    if (cx0 == cx1 && cy0 == cy1)
+        return !cell_blocked(wm, &ray, cx1, cy1);
+    if (abs_i64(cx1 - cx0) + abs_i64(cy1 - cy0) > 256)
+        return 0;
+
+    const int64_t adx = abs_i64((int64_t)x1 - x0), ady = abs_i64((int64_t)y1 - y0);
+    const int sx = (x1 > x0) - (x1 < x0), sy = (y1 > y0) - (y1 < y0);
+    int64_t cx = cx0, cy = cy0;
+    int64_t next_x = sx > 0 ? (cx0 + 1) * RVN_WALK_CELL_SIZE - x0 :
+        (sx < 0 ? x0 - cx0 * RVN_WALK_CELL_SIZE : 0);
+    int64_t next_y = sy > 0 ? (cy0 + 1) * RVN_WALK_CELL_SIZE - y0 :
+        (sy < 0 ? y0 - cy0 * RVN_WALK_CELL_SIZE : 0);
+    for (int i = 0; i < 512 && (cx != cx1 || cy != cy1); ++i) {
+        const int can_x = cx != cx1;
+        const int can_y = cy != cy1;
+        const uint64_t tx = (uint64_t)next_x * (uint64_t)ady;
+        const uint64_t ty = (uint64_t)next_y * (uint64_t)adx;
+        if (!can_y || (can_x && tx < ty)) {
+            cx += sx; next_x += RVN_WALK_CELL_SIZE;
+        } else if (!can_x || ty < tx) {
+            cy += sy; next_y += RVN_WALK_CELL_SIZE;
+        } else {
+            if (((cx + sx != cx1 || cy != cy1) && cell_blocked(wm, &ray, cx + sx, cy)) ||
+                ((cx != cx1 || cy + sy != cy1) && cell_blocked(wm, &ray, cx, cy + sy)))
+                return 0;
+            cx += sx; cy += sy;
+            next_x += RVN_WALK_CELL_SIZE; next_y += RVN_WALK_CELL_SIZE;
+        }
+        if ((cx != cx1 || cy != cy1) && cell_blocked(wm, &ray, cx, cy))
+            return 0;
+    }
+    return !cell_blocked(wm, &ray, cx1, cy1);
+}
+
+/* Return the floored distance, or -1 outside the positive sense range. */
+static int32_t retail_sense_distance(int64_t dx, int64_t dy, int64_t dz, int32_t range)
+{
+    if (range <= 0 || abs_i64(dx) > range || abs_i64(dy) > range || abs_i64(dz) > range)
+        return -1;
+
+    const uint64_t squared = (uint64_t)(dx * dx) + (uint64_t)(dy * dy) + (uint64_t)(dz * dz);
+    const uint64_t limit = (uint64_t)range + 1;
+    if (squared >= limit * limit)
+        return -1;
+
+    uint64_t dist = (uint64_t)sqrt((double)squared);
+    /* Correct rounding when the squared distance is just below a perfect square. */
+    if (dist * dist > squared)
+        --dist;
+    return (int32_t)dist;
+}
+
+static int64_t retail_sense_threshold(int32_t min, int32_t max, int32_t dist, int32_t range)
+{
+    return 100 - (max + ((int64_t)min - max) * dist / range);
+}
+
+static const double retail_angle_unit = 6.28318530717958647692 / 256.0;
+
+static int retail_angle_delta(double ax, double ay, double bx, double by)
+{
+    const double cross = ax * by - ay * bx;
+    const double dot = ax * bx + ay * by;
+    const int delta = (int)round(atan2(cross, dot) / retail_angle_unit);
+    return delta == 128 ? -128 : delta;
+}
+
+int rvn_ai_retail_can_see(const struct rvn_char_def *def,
+                          int32_t ax, int32_t ay, int32_t az, uint8_t face_256,
+                          int32_t tx, int32_t ty, int32_t tz,
+                          int32_t target_light_vis, int target_invisible,
+                          const struct rvn_walkmap *wm_opt)
+{
+    if (!def || target_invisible)
+        return 0;
+
+    const int64_t dx = (int64_t)tx - ax;
+    const int64_t dy = (int64_t)ty - ay;
+    const int32_t dist = retail_sense_distance(dx, dy, (int64_t)tz - az, def->sight_range);
+    if (dist < 0)
+        return 0;
+    if (dist > 0 && def->sight_angle < 128) {
+        int delta = 0;
+        if (dx != 0 || dy != 0) {
+            const double fx = sin(face_256 * retail_angle_unit);
+            const double fy = -cos(face_256 * retail_angle_unit);
+            delta = retail_angle_delta(fx, fy, (double)dx, (double)dy);
+        }
+        if (abs(delta) > def->sight_angle)
+            return 0;
+    }
+
+    int64_t vis = target_light_vis;
+    if (def->flags & RVN_CHARF_INFRAVISION)
+        vis = 10000;
+    else if (def->flags & RVN_CHARF_LIGHTBLIND)
+        vis = 100 - vis;
+
+    const int32_t eye_a = (int32_t)clamp_i64((int64_t)az + 50, INT32_MIN, INT32_MAX);
+    const int32_t eye_t = (int32_t)clamp_i64((int64_t)tz + 50, INT32_MIN, INT32_MAX);
+    if (!rvn_ai_has_walkmap_los(wm_opt, ax, ay, eye_a, tx, ty, eye_t))
+        return 0;
+
+    return vis >= retail_sense_threshold(def->sight_min, def->sight_max, dist,
+                                          def->sight_range);
+}
+
+int rvn_ai_retail_can_hear(const struct rvn_char_def *def,
+                           int32_t ax, int32_t ay, int32_t az,
+                           int32_t tx, int32_t ty, int32_t tz,
+                           int32_t target_noise, int target_invisible)
+{
+    if (!def || target_invisible)
+        return 0;
+
+    const int32_t dist = retail_sense_distance((int64_t)tx - ax, (int64_t)ty - ay,
+                                               (int64_t)tz - az, def->hear_range);
+    return dist >= 0 && target_noise > retail_sense_threshold(def->hear_min, def->hear_max,
+                                                             dist, def->hear_range);
+}
+
+uint32_t rvn_ai_retail_freq_ticks(int32_t min_cs, int32_t max_cs, uint32_t sim_hz,
+                                  struct rvn_rng *rng)
+{
+    const uint32_t lo = (uint32_t)clamp_i64((int64_t)min_cs * sim_hz / 100, 1, UINT32_MAX);
+    const uint32_t hi = (uint32_t)clamp_i64((int64_t)max_cs * sim_hz / 100, lo, UINT32_MAX);
+    if (rng && hi > lo)
+        return lo + rvn_rng_below(rng, hi - lo + 1u);
+    return lo;
+}
+
+int rvn_ai_flank_strafe_dir(int32_t ax, int32_t ay, int32_t tx, int32_t ty,
+                            int32_t bx, int32_t by)
+{
+    if ((tx == ax && ty == ay) || (bx == ax && by == ay))
+        return 0;
+    const int delta = retail_angle_delta((double)((int64_t)tx - ax), (double)((int64_t)ty - ay),
+                                         (double)((int64_t)bx - ax), (double)((int64_t)by - ay));
+    if (delta > 32 && delta < 96)
+        return -1;
+    if (delta < -32 && delta > -96)
+        return 1;
+    return 0;
 }
 
 static int in_range_i64(int64_t dx, int64_t dy, int64_t dz, int64_t r)

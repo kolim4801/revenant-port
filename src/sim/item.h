@@ -98,6 +98,7 @@ struct rvn_inventory {
     int32_t applied_weapon_damage;
     int32_t applied_weapon_damage_mod;
     int32_t applied_weapon_poison;
+    int32_t applied_stealth;
 };
 
 struct rvn_container {
@@ -167,6 +168,9 @@ int rvn_inv_remove(struct rvn_inventory *inv, uint32_t type_id, uint32_t count);
 int rvn_inv_equip(struct rvn_inventory *inv, const struct rvn_item_catalog *cat,
                   uint32_t type_id, const struct rvn_char_sheet *sheet,
                   const struct rvn_class_rules *cls, struct rvn_combatant *comb);
+void rvn_inv_sync_equipment(struct rvn_inventory *inv, const struct rvn_item_catalog *cat,
+                            struct rvn_combatant *comb);
+void rvn_inv_clear_applied(struct rvn_inventory *inv, struct rvn_combatant *comb);
 /* Move equipped gear back into the bag and update combat stats. */
 int rvn_inv_unequip(struct rvn_inventory *inv, const struct rvn_item_catalog *cat,
                     uint8_t eq_slot, struct rvn_combatant *comb);

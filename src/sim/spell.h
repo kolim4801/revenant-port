@@ -56,6 +56,7 @@ struct rvn_spell_variant {
 
 struct rvn_spell_def {
     char name[48], icon_name[48], anim_name[32];
+    char description[128], statline[64];
     int32_t damage_type, delay_ticks, poison_chance;
     uint32_t flags;
     uint8_t light_rgb[3], light_intensity, light_mult;
@@ -105,6 +106,9 @@ int rvn_spell_catalog_load_buf(const uint8_t *buf, size_t len,
                                struct rvn_spell_catalog *out);
 int rvn_spell_catalog_load_vfs(const struct rvn_vfs *vfs, const char *path,
                                struct rvn_spell_catalog *out);
+int32_t rvn_spell_find_variant_by_name(const struct rvn_spell_catalog *cat,
+                                      const char *name);
+int rvn_spell_is_summon_name(const char *spell_name, char *out_char_name, size_t cap);
 int32_t rvn_spell_resolve_talismans(const struct rvn_spell_catalog *cat,
                                     const char *code, int32_t invoke_skill);
 int rvn_spell_resolve_vfx(const struct rvn_spell_def *s_opt,

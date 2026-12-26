@@ -5,8 +5,24 @@
 #include "vfs/vfs.h"
 #include "core/core.h"
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+/* Retail Revenant.exe 0x420788/0x41f647/0x50d2b0 exterior axis, used by
+ * master.s doors and town.s Portout -25 18; opposite CanSee's forward vector. */
+static int32_t clamp_i32_d(double v) {
+    v = rint(v);
+    if (v <= (double)INT32_MIN) return INT32_MIN;
+    if (v >= (double)INT32_MAX) return INT32_MAX;
+    return (int32_t)v;
+}
+void rvn_script_polar_offset(uint8_t face_256, int32_t dist, int32_t angle_off,
+                             int32_t *out_dx, int32_t *out_dy) {
+    const double k = 6.28318530717958647692 / 256.0;
+    const double ang = ((double)face_256 + (double)angle_off) * k;
+    if (out_dx) *out_dx = clamp_i32_d((double)dist * sin(ang + 127.0 * k));
+    if (out_dy) *out_dy = clamp_i32_d((double)dist * cos(ang));
+}
 static int fold_ascii(int c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; }
 static int eq_ci(const char *a, const char *b) {
     while (*a && fold_ascii(*a) == fold_ascii(*b)) { ++a; ++b; }
@@ -20,6 +36,12 @@ static void copy_str(char *dst, size_t cap, const char *s) {
     size_t n = strlen(s);
     if (n >= cap) n = cap - 1;
     memcpy(dst, s, n); dst[n] = '\0';
+}
+static void strip_quotes(char *dst, size_t cap, const char *src) {
+    size_t n = strlen(src);
+    if (n >= 2 && ((src[0] == 34 && src[n-1] == 34) || (src[0] == 39 && src[n-1] == 39))) { ++src; n -= 2; }
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n); dst[n] = 0;
 }
 static void hash_str(struct rvn_hash *h, const char *s) {
     size_t n = strlen(s);
@@ -78,6 +100,26 @@ static enum rvn_script_err index_block_triggers(struct rvn_script_bank *bank, ui
             if (err) return err;
             continue;
         }
+        if (eq_ci(key, "DATA")) {
+            for (uint32_t c = n->first_child; c && c < d->node_count; c = d->nodes[c].next_sibling) {
+                const struct rvn_def_node *s = &d->nodes[c];
+                if (s->kind != RVN_DEF_NODE_STMT || !s->tok_count || !eq_ci(rvn_def_tok_text(d, s->first_tok), "NUMBER")) continue;
+                if (s->tok_count < 3) return RVN_SCRIPT_ERR_PARSE;
+                const char *raw = rvn_def_tok_text(d, s->first_tok + 1);
+                size_t len = strlen(raw);
+                if (len >= 2 && ((raw[0] == 34 && raw[len-1] == 34) || (raw[0] == 39 && raw[len-1] == 39))) len -= 2;
+                if (!len || len >= RVN_SCRIPT_NAME_CAP) return RVN_SCRIPT_ERR_PARSE;
+                struct rvn_script_data_init init = {0};
+                char value[64];
+                strip_quotes(init.name, sizeof init.name, raw);
+                strip_quotes(value, sizeof value, rvn_def_tok_text(d, s->first_tok + 2));
+                if (parse_i32(value, &init.value) != 1) return RVN_SCRIPT_ERR_PARSE;
+                void *p = bank->data_inits;
+                if (!grow_buf(&p, &bank->data_init_cap, sizeof init, bank->data_init_count + 1)) return RVN_SCRIPT_ERR_NOMEM;
+                bank->data_inits = p; bank->data_inits[bank->data_init_count++] = init;
+            }
+            continue;
+        }
         unsigned j = 0;
         while (j < sizeof names / sizeof *names && !eq_ci(key, names[j])) ++j;
         if (j == sizeof names / sizeof *names) continue;
@@ -102,13 +144,13 @@ void rvn_script_bank_init(struct rvn_script_bank *bank) {
 void rvn_script_bank_free(struct rvn_script_bank *bank) {
     if (!bank) return;
     for (size_t i = 0; i < bank->doc_count; ++i) rvn_def_free(&bank->docs[i].def);
-    free(bank->docs); free(bank->triggers); rvn_script_bank_init(bank);
+    free(bank->docs); free(bank->triggers); free(bank->data_inits); rvn_script_bank_init(bank);
 }
 enum rvn_script_err rvn_script_bank_add_bytes(struct rvn_script_bank *bank, const char *name, const uint8_t *buf, size_t len) {
     if (!bank || !name || !buf || !len || len > RVN_DEF_MAX_BYTES || bank->doc_count >= UINT32_MAX) return RVN_SCRIPT_ERR_ARG;
     struct rvn_script_doc doc;
     rvn_def_init(&doc.def);
-    size_t old_count = bank->trigger_count;
+    size_t old_count = bank->trigger_count, old_data_count = bank->data_init_count;
     enum rvn_script_err err = RVN_SCRIPT_ERR_PARSE;
     if (rvn_def_parse(buf, len, RVN_DEF_F_EOL_QUOTES | RVN_DEF_F_LINE_CONT, &doc.def) == RVN_DEF_OK && doc.def.node_count) {
         for (size_t ni = 0; ni < doc.def.node_count; ++ni) {
@@ -128,7 +170,7 @@ enum rvn_script_err rvn_script_bank_add_bytes(struct rvn_script_bank *bank, cons
             if (!err) { copy_str(doc.name, sizeof doc.name, name); bank->docs[bank->doc_count++] = doc; return RVN_SCRIPT_OK; }
         }
     }
-    bank->trigger_count = old_count; rvn_def_free(&doc.def); return err;
+    bank->trigger_count = old_count; bank->data_init_count = old_data_count; rvn_def_free(&doc.def); return err;
 }
 
 static int cmp_path_ptr(const void *a, const void *b) {
@@ -139,6 +181,7 @@ enum rvn_script_err rvn_script_bank_load_vfs_prefix(struct rvn_script_bank *bank
     if (!bank || !vfs) return RVN_SCRIPT_ERR_ARG;
     const size_t old_docs = bank->doc_count;
     const size_t old_triggers = bank->trigger_count;
+    const size_t old_data_count = bank->data_init_count;
     struct rvn_vfs_entry_info *entries = NULL;
     const char **paths = NULL;
     size_t count = 0, matched = 0;
@@ -172,6 +215,7 @@ done:
             rvn_def_free(&bank->docs[i].def);
         bank->doc_count = old_docs;
         bank->trigger_count = old_triggers;
+        bank->data_init_count = old_data_count;
     }
     free(paths);
     free(entries);
@@ -313,6 +357,20 @@ int rvn_script_vm_get_var(const struct rvn_script_vm *vm, const char *name, int3
     }
     return 0;
 }
+enum rvn_script_err rvn_script_vm_apply_bank_defaults(struct rvn_script_vm *vm) {
+    if (!vm || !vm->bank) return RVN_SCRIPT_ERR_ARG;
+    for (size_t i = 0; i < vm->bank->data_init_count; ++i) {
+        const struct rvn_script_data_init *d = &vm->bank->data_inits[i];
+        if (!rvn_script_vm_get_var(vm, d->name, NULL)) {
+            enum rvn_script_err err = rvn_script_vm_set_var(vm, d->name, d->value);
+            if (err) return err;
+        }
+    }
+    return RVN_SCRIPT_OK;
+}
+void rvn_script_vm_finish_buysell(struct rvn_script_vm *vm) {
+    if (vm && vm->state == RVN_SCRIPT_VM_WAIT_BUYSELL) vm->state = RVN_SCRIPT_VM_RUNNING;
+}
 int rvn_script_vm_sync_vars(struct rvn_script_vm *dst, const struct rvn_script_vm *src) {
     if (!dst || !src) return -1;
     for (size_t i = 0; i < src->var_count; ++i) {
@@ -405,7 +463,7 @@ void rvn_script_vm_hash(const struct rvn_script_vm *vm, struct rvn_hash *h) {
     rvn_hash_u32(h, vm->dropped_events);
     for (size_t i = 0; i < vm->event_count; ++i) {
         const struct rvn_script_event *ev = &vm->events[i];
-        rvn_hash_u32(h, ev->kind); hash_str(h, ev->actor);
+        rvn_hash_u32(h, ev->kind); rvn_hash_u32(h, ev->flags); hash_str(h, ev->actor);
         hash_str(h, ev->key); hash_str(h, ev->text);
         rvn_hash_u32(h, ev->x); rvn_hash_u32(h, ev->y);
         rvn_hash_u32(h, ev->z); rvn_hash_u32(h, ev->value);
@@ -461,57 +519,141 @@ static int32_t parse_val(const struct rvn_script_vm *vm, const char *s) {
     if (parse_i32(s, &v) != 1) { v = 0; rvn_script_vm_get_var(vm, s, &v); }
     return v;
 }
-static inline int eval_if(const struct rvn_script_vm *vm, const struct rvn_def *d,
-                          const struct rvn_def_node *node, const struct rvn_script_query_ctx *ctx_opt) {
+static int eval_value(const struct rvn_script_vm *vm, const struct rvn_def *d,
+                      uint32_t first, uint32_t end, const struct rvn_script_query_ctx *ctx,
+                      int32_t *out) {
+    if (first >= end) return 0;
+    const char *s = rvn_def_tok_text(d, first);
+    *out = 0;
+    if (first + 1 == end) { *out = parse_val(vm, s); return 1; }
+    if (first + 2 >= end || strcmp(rvn_def_tok_text(d, first + 1), ".")) return 0;
+    const char *actor = resolve_actor(vm, s), *method = rvn_def_tok_text(d, first + 2);
+    const char *arg = first + 3 < end ? rvn_def_tok_text(d, first + 3) : "";
+    char clean[RVN_SCRIPT_TEXT_CAP]; strip_quotes(clean, sizeof clean, arg);
+    if (eq_ci(method, "GETITEMAMOUNT")) {
+        if (ctx && ctx->get_item_amount) *out = ctx->get_item_amount(ctx->user, actor, clean);
+        return 1;
+    }
+    if (eq_ci(method, "FACE")) {
+        uint8_t face = 0;
+        if (!ctx || !ctx->get_actor_face || !ctx->get_actor_face(ctx->user, actor, &face)) return 0;
+        *out = face; return 1;
+    }
+    if (eq_ci(method, "POSITION") && first + 5 == end && !strcmp(arg, ".")) {
+        int32_t x, y, z;
+        if (!ctx || !ctx->get_actor_pos || !ctx->get_actor_pos(ctx->user, actor, &x, &y, &z)) return 0;
+        const char *axis = rvn_def_tok_text(d, first + 4);
+        if (eq_ci(axis, "X")) *out = x; else if (eq_ci(axis, "Y")) *out = y;
+        else if (eq_ci(axis, "Z")) *out = z; else return 0;
+        return 1;
+    }
+    if (eq_ci(method, "ISATRELATIVEPOSITION") || eq_ci(method, "ISATRELATIVEDISTANCE") ||
+        eq_ci(method, "ISOUTSIDE") || eq_ci(method, "GETDISTANCE") || eq_ci(method, "GETDIST")) {
+        int32_t ax, ay, az, bx, by, bz;
+        if (!ctx || !ctx->get_actor_pos || first + 3 >= end ||
+            !ctx->get_actor_pos(ctx->user, actor, &ax, &ay, &az) ||
+            !ctx->get_actor_pos(ctx->user, resolve_actor(vm, clean), &bx, &by, &bz)) return 0;
+        double dx = (double)ax - bx, dy = (double)ay - by;
+        if (eq_ci(method, "GETDISTANCE") || eq_ci(method, "GETDIST")) {
+            double dz = (double)az - bz, dist = sqrt(dx * dx + dy * dy + dz * dz);
+            *out = dist >= INT32_MAX ? INT32_MAX : (int32_t)dist; return 1;
+        }
+        if (eq_ci(method, "ISATRELATIVEPOSITION")) {
+            if (first + 5 >= end) return 0;
+            dx -= parse_val(vm, rvn_def_tok_text(d, first + 4));
+            dy -= parse_val(vm, rvn_def_tok_text(d, first + 5));
+            *out = fabs(dx) <= 64 && fabs(dy) <= 64; return 1;
+        }
+        uint8_t face = 0;
+        const char *facing = eq_ci(method, "ISOUTSIDE") ? actor : resolve_actor(vm, clean);
+        if (!ctx->get_actor_face || !ctx->get_actor_face(ctx->user, facing, &face)) return 0;
+        const double k = 6.2831853071795864769 / 256.0;
+        if (eq_ci(method, "ISOUTSIDE")) {
+            *out = -dx * sin((face + 127) * k) - dy * cos(face * k) >= 0; return 1;
+        }
+        if (first + 5 >= end) return 0;
+        int32_t dist = parse_val(vm, rvn_def_tok_text(d, first + 4));
+        int32_t off = parse_val(vm, rvn_def_tok_text(d, first + 5));
+        int32_t offset_x, offset_y;
+        rvn_script_polar_offset(face, dist, off, &offset_x, &offset_y);
+        dx -= offset_x; dy -= offset_y;
+        *out = fabs(dx) <= 64 && fabs(dy) <= 64; return 1;
+    }
+    if (ctx && ctx->get_actor_stat) {
+        const char *prop = eq_ci(method, "STAT") ? clean : method;
+        return ctx->get_actor_stat(ctx->user, actor, prop, out);
+    }
+    return 1;
+}
+static int eval_clause(const struct rvn_script_vm *vm, const struct rvn_def *d,
+                       uint32_t first, uint32_t end, const struct rvn_script_query_ctx *ctx) {
     static const char *const ops[] = {"=", "==", "!=", "<>", "<", ">", "<=", ">="};
-    for (uint32_t i = 2; i + 1 < node->tok_count; ++i) {
-        const char *op = rvn_def_tok_text(d, node->first_tok + i);
-        char pair[3] = {0};
-        if (i + 3 == node->tok_count && strlen(op) == 1) {
-            const char *next = rvn_def_tok_text(d, node->first_tok + i + 1);
-            if (strlen(next) != 1) continue;
-            pair[0] = op[0]; pair[1] = next[0]; op = pair;
-        } else if (i + 2 != node->tok_count) continue;
-        size_t cmp = 0;
-        while (cmp < sizeof ops / sizeof ops[0] && strcmp(op, ops[cmp])) ++cmp;
-        if (cmp == sizeof ops / sizeof ops[0]) continue;
-        const char *lhs_tok = rvn_def_tok_text(d, node->first_tok + 1);
-        int32_t lhs = 0, rhs = parse_val(vm, rvn_def_tok_text(d, node->first_tok + node->tok_count - 1));
-        if (i == 2) lhs = parse_val(vm, lhs_tok);
-        else if (i >= 4 && eq_ci(rvn_def_tok_text(d, node->first_tok + 2), ".")) {
-            const char *actor = resolve_actor(vm, lhs_tok);
-            const char *method = rvn_def_tok_text(d, node->first_tok + 3);
-            if (i >= 5 && eq_ci(method, "GETITEMAMOUNT")) {
-                lhs = (ctx_opt && ctx_opt->get_item_amount)
-                    ? ctx_opt->get_item_amount(ctx_opt->user, actor, rvn_def_tok_text(d, node->first_tok + 4)) : 0;
-            } else if (i >= 7 && eq_ci(method, "ISATRELATIVEPOSITION") && ctx_opt && ctx_opt->get_actor_pos) {
-                const char *rel_target = resolve_actor(vm, rvn_def_tok_text(d, node->first_tok + 4));
-                int32_t ax = 0, ay = 0, az = 0, tx = 0, ty = 0, tz = 0;
-                int32_t dx = parse_val(vm, rvn_def_tok_text(d, node->first_tok + 5));
-                int32_t dy = parse_val(vm, rvn_def_tok_text(d, node->first_tok + 6));
-                if (ctx_opt->get_actor_pos(ctx_opt->user, actor, &ax, &ay, &az) &&
-                    ctx_opt->get_actor_pos(ctx_opt->user, rel_target, &tx, &ty, &tz)) {
-                    int64_t ex = (int64_t)ax - ((int64_t)tx + dx);
-                    int64_t ey = (int64_t)ay - ((int64_t)ty + dy);
-                    if (ex < 0) ex = -ex;
-                    if (ey < 0) ey = -ey;
-                    lhs = (ex <= 64 && ey <= 64) ? 1 : 0;
-                }
-            } else if (ctx_opt && ctx_opt->get_actor_stat) {
-                const char *arg = (i >= 5 && eq_ci(method, "STAT")) ? rvn_def_tok_text(d, node->first_tok + 4) : method;
-                if (!ctx_opt->get_actor_stat(ctx_opt->user, actor, arg, &lhs)) return 0;
-            }
-        } else return 0;
+    for (uint32_t i = first + 1; i + 1 < end; ++i) {
+        const char *op = rvn_def_tok_text(d, i);
+        char pair[3] = {0}; uint32_t rhs_idx = i + 1;
+        if (i + 3 == end && strlen(op) == 1) {
+            const char *next = rvn_def_tok_text(d, i + 1);
+            if (strlen(next) == 1) { pair[0] = op[0]; pair[1] = next[0]; op = pair; rhs_idx++; }
+        }
+        if (rhs_idx + 1 != end) continue;
+        size_t cmp = 0; while (cmp < 8 && strcmp(op, ops[cmp])) ++cmp;
+        if (cmp == 8) continue;
+        if (i == first + 3 && !strcmp(rvn_def_tok_text(d, first + 1), ".") &&
+            eq_ci(rvn_def_tok_text(d, first + 2), "LASTATTACK")) {
+            char left[RVN_SCRIPT_TEXT_CAP] = {0}, right[RVN_SCRIPT_TEXT_CAP];
+            if (cmp > 3 || !ctx || !ctx->get_actor_str ||
+                !ctx->get_actor_str(ctx->user, resolve_actor(vm, rvn_def_tok_text(d, first)), "LASTATTACK", left, sizeof left)) return 0;
+            left[sizeof left - 1] = 0;
+            char stripped[RVN_SCRIPT_TEXT_CAP]; strip_quotes(stripped, sizeof stripped, left);
+            strip_quotes(right, sizeof right, rvn_def_tok_text(d, rhs_idx));
+            return cmp < 2 ? eq_ci(stripped, right) : !eq_ci(stripped, right);
+        }
+        int32_t lhs, rhs = parse_val(vm, rvn_def_tok_text(d, rhs_idx));
+        if (!eval_value(vm, d, first, i, ctx, &lhs)) return 0;
         switch (cmp) {
-            case 0: case 1: return lhs == rhs;
-            case 2: case 3: return lhs != rhs;
-            case 4: return lhs < rhs;
-            case 5: return lhs > rhs;
-            case 6: return lhs <= rhs;
-            default: return lhs >= rhs;
+            case 0: case 1: return lhs == rhs; case 2: case 3: return lhs != rhs;
+            case 4: return lhs < rhs; case 5: return lhs > rhs;
+            case 6: return lhs <= rhs; default: return lhs >= rhs;
         }
     }
     return 0;
+}
+static int eval_expr(const struct rvn_script_vm *vm, const struct rvn_def *d,
+                     uint32_t first, uint32_t end, const struct rvn_script_query_ctx *ctx,
+                     int rec_depth) {
+    if (rec_depth > 16 || first >= end) return 0;
+    while (first < end && !strcmp(rvn_def_tok_text(d, first), "(") &&
+           !strcmp(rvn_def_tok_text(d, end - 1), ")")) {
+        int depth = 0, wraps = 1;
+        for (uint32_t i = first; i < end - 1; ++i) {
+            const char *tok = rvn_def_tok_text(d, i);
+            if (!strcmp(tok, "(")) ++depth;
+            else if (!strcmp(tok, ")")) { if (--depth == 0) { wraps = 0; break; } }
+        }
+        if (!wraps) break;
+        ++first; --end;
+    }
+    int group = 1, depth = 0, has_logic = 0;
+    uint32_t seg = first;
+    for (uint32_t i = first; i <= end; ++i) {
+        const char *tok = i < end ? rvn_def_tok_text(d, i) : "OR";
+        if (i < end) {
+            if (!strcmp(tok, "(")) { ++depth; continue; }
+            if (!strcmp(tok, ")")) { if (depth) --depth; continue; }
+        }
+        if (depth || (!eq_ci(tok, "AND") && !eq_ci(tok, "OR"))) continue;
+        if (i < end) has_logic = 1;
+        if (has_logic) {
+            if (group) group = eval_expr(vm, d, seg, i, ctx, rec_depth + 1);
+            if (eq_ci(tok, "OR")) { if (group) return 1; group = 1; }
+            seg = i + 1;
+        }
+    }
+    return has_logic ? 0 : eval_clause(vm, d, first, end, ctx);
+}
+static int eval_if(const struct rvn_script_vm *vm, const struct rvn_def *d,
+                   const struct rvn_def_node *node, const struct rvn_script_query_ctx *ctx) {
+    return eval_expr(vm, d, node->first_tok + 1, node->first_tok + node->tok_count, ctx, 0);
 }
 enum rvn_script_err rvn_script_vm_start(struct rvn_script_vm *vm, const struct rvn_script_trigger *trig) {
     if (!vm || !vm->bank || !trig || trig->doc_index >= vm->bank->doc_count) return RVN_SCRIPT_ERR_ARG;
@@ -617,7 +759,7 @@ static void emit_actor_verb(struct rvn_script_vm *vm,
         } else {
             copy_str(ev.text, sizeof ev.text, a0);
         }
-    } else if (eq_ci(verb, "POS")) {
+    } else if (eq_ci(verb, "POS") || eq_ci(verb, "POSITION")) {
         ev.kind = RVN_SCRIPT_EV_POS;
         ev.value = -1;
         int32_t coords[4] = {0};
@@ -635,6 +777,7 @@ static void emit_actor_verb(struct rvn_script_vm *vm,
     } else if (eq_ci(verb, "GOTORELATIVEPOSITION") || eq_ci(verb, "GOTORELATIVEDISTANCE") || eq_ci(verb, "GOTORELATIVEP")) {
         ev.kind = RVN_SCRIPT_EV_GOTO;
         ev.value = 1;
+        if (eq_ci(verb, "GOTORELATIVEDISTANCE")) ev.flags |= RVN_SCRIPT_EVF_POLAR;
         copy_str(ev.key, sizeof ev.key, a0);
         int32_t coords[2] = {0};
         uint32_t cnt = parse_int_list(vm, d, n, arg_off + 1, coords, 2);
@@ -678,7 +821,7 @@ static void emit_actor_verb(struct rvn_script_vm *vm,
         ev.kind = RVN_SCRIPT_EV_STOP;
     } else if (eq_ci(verb, "STATE")) {
         ev.kind = RVN_SCRIPT_EV_STATE;
-        copy_str(ev.text, sizeof ev.text, a0);
+        copy_str(ev.text, sizeof ev.text, eq_ci(a0, "=") && argc > 1 ? rvn_def_tok_text(d, n->first_tok + arg_off + 1) : a0);
     } else if (eq_ci(verb, "STAT")) {
         ev.kind = RVN_SCRIPT_EV_STAT;
         copy_str(ev.key, sizeof ev.key, a0);
@@ -719,12 +862,20 @@ static enum rvn_script_err exec_untargeted_stmt(struct rvn_script_vm *vm,
                                                  const struct rvn_def *d,
                                                  const struct rvn_def_node *n,
                                                  uint32_t base,
-                                                 uint8_t nowait)
+                                                 uint8_t nowait,
+                                                 const struct rvn_script_query_ctx *ctx_opt)
 {
     const char *k = rvn_def_tok_text(d, n->first_tok + base);
     uint32_t argc = n->tok_count > (base + 1) ? n->tok_count - (base + 1) : 0;
     const char *a0 = argc >= 1 ? rvn_def_tok_text(d, n->first_tok + base + 1) : "";
 
+    if (argc >= 2 && eq_ci(k, "SETPROTOVARIABLE")) {
+        uint32_t first = base + 2;
+        if (first < n->tok_count && eq_ci(rvn_def_tok_text(d, n->first_tok + first), "=")) ++first;
+        int32_t val = 0;
+        eval_value(vm, d, n->first_tok + first, n->first_tok + n->tok_count, ctx_opt, &val);
+        return rvn_script_vm_set_var(vm, a0, val);
+    }
     if (argc >= 2 && eq_ci(k, "SET")) {
         return rvn_script_vm_set_var(vm, a0, parse_opt_eq_val(vm, d, n, base + 2));
     }
@@ -738,7 +889,11 @@ static enum rvn_script_err exec_untargeted_stmt(struct rvn_script_vm *vm,
 
     if (argc >= 1 && eq_ci(k, "WAIT")) {
         int32_t ticks = 0;
-        if (eq_ci(a0, "RESPONSE")) {
+        if (eq_ci(a0, "BUYSELL")) {
+            vm->state = RVN_SCRIPT_VM_WAIT_BUYSELL;
+        } else if (eq_ci(a0, "RESPCTRLON")) {
+            vm->state = RVN_SCRIPT_VM_WAIT_RESPONSE; vm->control_enabled = 1;
+        } else if (eq_ci(a0, "RESPONSE")) {
             vm->state = RVN_SCRIPT_VM_WAIT_RESPONSE;
         } else if (eq_ci(a0, "SCREENFADE")) {
             if (!nowait && vm->fade_alpha != vm->fade_target) {
@@ -858,24 +1013,34 @@ static enum rvn_script_err exec_untargeted_stmt(struct rvn_script_vm *vm,
     }
     if (eq_ci(k, "ADDAT")) {
         ev.kind = RVN_SCRIPT_EV_ADD;
-        int32_t coords[3] = {0};
-        uint32_t num_cnt = 0;
-        uint32_t text_tok_idx = 0;
+        ev.value = -1;
+        const char *coord_toks[3];
+        const char *effect = "";
+        uint32_t tok_count = 0;
         for (uint32_t i = 0; i < argc; ++i) {
             const char *tok = rvn_def_tok_text(d, n->first_tok + base + 1 + i);
             if (eq_ci(tok, ",")) continue;
-            int32_t val = 0;
-            if (num_cnt < 3 && parse_i32(tok, &val) == 1) {
-                coords[num_cnt++] = val;
-            } else if (!text_tok_idx) {
-                text_tok_idx = base + 1 + i;
-            }
+            if (tok_count < 3) coord_toks[tok_count] = tok;
+            ++tok_count;
+            effect = tok;
         }
-        if (num_cnt >= 1) ev.x = coords[0];
-        if (num_cnt >= 2) ev.y = coords[1];
-        if (num_cnt >= 3) ev.z = coords[2];
-        if (text_tok_idx) {
-            copy_str(ev.text, sizeof ev.text, rvn_def_tok_text(d, n->first_tok + text_tok_idx));
+        copy_str(ev.text, sizeof ev.text, effect);
+        if (tok_count == 3 || tok_count == 4) {
+            const uint32_t coord_count = tok_count - 1;
+            int32_t coords[3] = {0};
+            uint32_t i = 0;
+            for (; i < coord_count; ++i) {
+                if (parse_i32(coord_toks[i], &coords[i]) != 1 &&
+                    rvn_script_vm_get_var(vm, coord_toks[i], &coords[i]) != 1)
+                    break;
+            }
+            if (i == coord_count) {
+                ev.x = coords[0];
+                ev.y = coords[1];
+                ev.z = coords[2];
+                ev.value = 1;
+                if (coord_count == 2) ev.flags |= RVN_SCRIPT_EVF_2D;
+            }
         }
         push_event(vm, &ev);
         return RVN_SCRIPT_OK;
@@ -886,7 +1051,7 @@ static enum rvn_script_err exec_untargeted_stmt(struct rvn_script_vm *vm,
         push_event(vm, &ev);
         return RVN_SCRIPT_OK;
     }
-    if (eq_ci(k, "SETPROTOVARIABLE") || eq_ci(k, "SETCDVOLUME") || eq_ci(k, "INCIDENTALS")) {
+    if (eq_ci(k, "SETCDVOLUME")) {
         return RVN_SCRIPT_OK;
     }
 
@@ -919,7 +1084,7 @@ enum rvn_script_err rvn_script_vm_step(struct rvn_script_vm *vm,
     } else if (vm->state == RVN_SCRIPT_VM_WAIT_TICKS) {
         if (vm->wait_ticks && --vm->wait_ticks) return RVN_SCRIPT_OK;
         vm->state = RVN_SCRIPT_VM_RUNNING;
-    } else if (vm->state == RVN_SCRIPT_VM_WAIT_RESPONSE) return RVN_SCRIPT_OK;
+    } else if (vm->state == RVN_SCRIPT_VM_WAIT_RESPONSE || vm->state == RVN_SCRIPT_VM_WAIT_BUYSELL) return RVN_SCRIPT_OK;
 
     while (vm->state == RVN_SCRIPT_VM_RUNNING) {
         if (!vm->frame_depth) {
@@ -966,7 +1131,7 @@ enum rvn_script_err rvn_script_vm_step(struct rvn_script_vm *vm,
             if (n->tok_count >= base + 3 && !strcmp(rvn_def_tok_text(d, n->first_tok + base + 1), ".")) {
                 exec_dotted_stmt(vm, d, n, base, nowait);
             } else if (base < n->tok_count) {
-                enum rvn_script_err err = exec_untargeted_stmt(vm, d, n, base, nowait);
+                enum rvn_script_err err = exec_untargeted_stmt(vm, d, n, base, nowait, ctx_opt);
                 if (err != RVN_SCRIPT_OK) { vm->state = RVN_SCRIPT_VM_FAULT; return vm->last_err = err; }
             }
         }

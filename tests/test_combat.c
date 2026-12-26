@@ -16,6 +16,7 @@
 
 static const uint8_t rules_text[] =
     "HEALTHDATA 30, 2, 3000\nFATIGUEDATA 2, 15, 80\nMANADATA 20, 1, 6000\n"
+    "POISONDATA 4, 100\nDAYLENGTH 60000\nTWILIGHT 30, 6\n"
     "TOHITCENTER 55\nTOHITBLOCK 20\nTOHITFACE 15\n";
 
 #define ATTACK_TAIL "2, 2, 6, 0, 0, 64, 0, 48, 32, 10, 12, 0, WM_HAND, 0, 100, 0, 0\n"
@@ -107,6 +108,26 @@ int main(int argc, char **argv)
     CHECK(rules.mana_per_level == 20 && rules.mana_regen_pct == 1 &&
           rules.mana_regen_period == 6000 && rules.tohit_center == 55 &&
           rules.tohit_block == 20 && rules.tohit_face == 15);
+    CHECK(rules.poison_period == 4 && rules.poison_damage == 100 &&
+          rules.day_length == 60000 && rules.twilight_len == 30 && rules.twilight_steps == 6);
+
+    {
+        struct rvn_combat_rules poison_rules = rules;
+        poison_rules.poison_damage = 200;
+        struct rvn_combatant poisoned[2] = {
+            {.hp = 3, .poison_ticks = 2 * rules.poison_period},
+            {.hp = 4, .poison_ticks = 2 * rules.poison_period, .boss_flags = RVN_CF_NODIE},
+        };
+        for (int32_t i = 1; i < rules.poison_period; ++i)
+            rvn_combat_step(poisoned, 2, &poison_rules, NULL, NULL, 0);
+        CHECK(poisoned[0].hp == 3 && poisoned[1].hp == 4);
+        rvn_combat_step(poisoned, 2, &poison_rules, NULL, NULL, 0);
+        CHECK(poisoned[0].hp == 1 && poisoned[1].hp == 2);
+        for (int32_t i = 0; i < rules.poison_period; ++i)
+            rvn_combat_step(poisoned, 2, &poison_rules, NULL, NULL, 0);
+        CHECK(poisoned[0].hp == 0 && poisoned[0].state == RVN_COMBAT_DEAD);
+        CHECK(poisoned[1].hp == 1 && poisoned[1].state != RVN_COMBAT_DEAD);
+    }
 
     struct rvn_char_catalog cat, copy;
     rvn_char_catalog_init(&cat);

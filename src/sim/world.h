@@ -11,6 +11,18 @@
 #define RVN_WORLD_MAX_ENTITIES 65536u
 #define RVN_WORLD_SECTOR_SIZE 1024
 
+enum {
+  RVN_OF_IMMOBILE = 0x00000001u,
+  RVN_OF_AI = 0x00000020u,
+  RVN_OF_INVISIBLE = 0x00000080u,
+  RVN_OF_EDITOR = 0x00000100u,
+  RVN_OF_PAUSE = 0x00200000u,
+  RVN_OF_NOWALK = 0x00400000u,
+  RVN_OF_PARALIZE = 0x00800000u,
+  RVN_OF_ICED = 0x02000000u,
+  RVN_OF_INVULNERABLE = 0x10000000u
+};
+
 enum rvn_world_err {
   RVN_WORLD_OK = 0,
   RVN_WORLD_ERR_ARG,
@@ -38,6 +50,9 @@ struct rvn_world_entity {
   char name[256];
   uint8_t has_light, light_flags, light_r, light_g, light_b, light_intensity;
   uint16_t light_mult;
+  uint16_t initial_state;
+  uint8_t face;
+  uint8_t has_face_state;
 };
 
 struct rvn_world {

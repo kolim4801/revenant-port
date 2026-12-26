@@ -1341,6 +1341,34 @@ static int check_endless_coop_combat(struct fixture *f)
     return status ? -1 : 0;
 }
 
+static int check_retail_sav(void)
+{
+    const struct rvn_app_live_cfg cfg = {0};
+    struct rvn_app_runtime *rt = rvn_app_runtime_create(&cfg, WIDTH, HEIGHT);
+    struct rvn_campaign campaign;
+    char path[sizeof temp_root + sizeof "/retail.sav"];
+    char missing[sizeof temp_root + sizeof "/missing/retail.sav"];
+    int32_t value = 0;
+    CHECK(rt != NULL);
+    rvn_campaign_init(&campaign, "Test", 1);
+    rt->campaign = &campaign;
+    snprintf(path, sizeof path, "%s/retail.sav", temp_root);
+    snprintf(missing, sizeof missing, "%s/missing/retail.sav", temp_root);
+    CHECK(rvn_script_vm_set_var(&campaign.vm, "rvn_test_sav_var", 42) == RVN_SCRIPT_OK);
+    CHECK(rvn_app_runtime_export_retail_sav(rt, path) == 0);
+    CHECK(rvn_script_vm_set_var(&campaign.vm, "rvn_test_sav_var", 999) == RVN_SCRIPT_OK);
+    CHECK(rvn_app_runtime_import_retail_sav(rt, missing) == -1);
+    CHECK(rvn_app_runtime_export_retail_sav(rt, missing) == -1);
+    CHECK(rvn_script_vm_get_var(&campaign.vm, "rvn_test_sav_var", &value) && value == 999);
+    CHECK(rvn_app_runtime_import_retail_sav(rt, path) == 0);
+    CHECK(rvn_script_vm_get_var(&campaign.vm, "rvn_test_sav_var", &value) && value == 42);
+    CHECK(unlink(path) == 0);
+    rt->campaign = NULL;
+    rvn_campaign_free(&campaign);
+    rvn_app_runtime_destroy(rt);
+    return 0;
+}
+
 static int run_gate(void)
 {
     CHECK(check_cast_input() == 0);
@@ -1349,7 +1377,7 @@ static int run_gate(void)
     CHECK(f);
     int status = -1;
     if (mkdtemp(temp_root)) {
-        status = check_pack(f) || init_fixture(f) || check_cast_hostility(f) ||
+        status = check_retail_sav() || check_pack(f) || init_fixture(f) || check_cast_hostility(f) ||
                  check_coop_formation_goals(f) || check_coop_attack(f) || check_vanilla(f) ||
                  check_menu_endless_toggle(f) || check_intro_movie(f) || check_endless(f) ||
                  check_hardcore_death(f) || check_hardcore_death_retry(f) ||

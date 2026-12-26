@@ -47,7 +47,9 @@ void rvn_combat_rules_defaults(struct rvn_combat_rules *r)
             .fatigue_wait = 3, .fatigue_regen = 10, .fatigue_per_level = 75,
             .mana_per_level = 25, .mana_regen_pct = 1, .mana_regen_period = 6000,
             .tohit_center = 50, .tohit_range_char = 12, .tohit_range_plyr = 10,
-            .tohit_block = 25, .tohit_face = 25
+            .tohit_block = 25, .tohit_face = 25,
+            .poison_period = 6, .poison_damage = 100, .day_length = 80000,
+            .twilight_len = 60, .twilight_steps = 8
         };
     }
 }
@@ -92,20 +94,24 @@ const struct rvn_char_def *rvn_char_catalog_find(const struct rvn_char_catalog *
     return char_at(cat, rvn_char_catalog_index(cat, name));
 }
 
+/* catalog_list() and retail char.def GROUPS/ENEMIES are comma-delimited and contain
+ * multi-word names ("Pale Ogrok", "Earth Golem"); trim spaces without splitting on them. */
 static int list_sep(char c)
 {
-    return c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    return c == ',' || c == '\r' || c == '\n';
 }
 
 static const char *list_next(const char **cursor, size_t *len)
 {
     const char *p = *cursor;
-    while (list_sep(*p))
+    while (list_sep(*p) || *p == ' ' || *p == '\t')
         ++p;
     const char *start = p;
     while (*p && !list_sep(*p))
         ++p;
     *cursor = p;
+    while (p > start && (p[-1] == ' ' || p[-1] == '\t'))
+        --p;
     *len = (size_t)(p - start);
     return start;
 }
@@ -133,7 +139,7 @@ int rvn_char_is_hostile(const struct rvn_char_def *a, const struct rvn_char_def 
     while (enemy = list_next(&cursor, &len), len) {
         if (skip_player && span_eq(enemy, len, "player", 6))
             continue;
-        if (list_has(b->groups, enemy, len))
+        if (list_has(b->groups, enemy, len) || span_eq(b->name, strlen(b->name), enemy, len))
             return 1;
     }
     return 0;
@@ -178,11 +184,18 @@ void rvn_combatant_init(struct rvn_combatant *c, const struct rvn_combat_rules *
                             0, INT32_MAX);
     if (!is_player) {
         const struct rvn_char_def *def = char_at(chars, c->char_idx);
-        if (def && def->has_health && def->health > 0) {
-            c->max_hp = clamp_i32((int64_t)def->health * c->level, 1, INT32_MAX);
-            if (def->has_fatigue && def->fatigue > 0)
-                c->max_stamina = clamp_i32((int64_t)def->fatigue * c->level, 1, INT32_MAX);
-            c->max_mana = (def->has_mana && def->mana >= 0) ? def->mana : 0;
+        if (def) {
+            if (def->has_health && def->health > 0) {
+                c->max_hp = clamp_i32((int64_t)def->health * c->level, 1, INT32_MAX);
+                if (def->has_fatigue && def->fatigue > 0)
+                    c->max_stamina = clamp_i32((int64_t)def->fatigue * c->level, 1, INT32_MAX);
+                c->max_mana = (def->has_mana && def->mana >= 0) ? def->mana : 0;
+            }
+            if (def->has_weapon_type && def->weapon_type >= 0 && def->weapon_type <= 7)
+                c->weapon_mask = (uint16_t)(1u << def->weapon_type);
+            c->armor_prot = def->armor_val;
+            c->defense_mod = def->defense_mod;
+            c->attack_mod = def->attack_mod;
         }
     }
     c->hp = c->max_hp;
@@ -203,12 +216,148 @@ static const struct rvn_char_attack *attack_at(const struct rvn_char_catalog *ca
     return cat && cat->attacks && idx < cat->attack_count ? &cat->attacks[idx] : NULL;
 }
 
-int rvn_combat_start_attack(struct rvn_combatant *att,
-                            const struct rvn_char_catalog *chars, uint8_t button,
-                            int32_t dist_to_target)
+static uint32_t available_attacks(const struct rvn_char_catalog *chars,
+                                  const struct rvn_char_def *def)
 {
-    if (!att)
+    if (!def || !attack_at(chars, def->first_attack))
+        return 0;
+    uint32_t available = chars->attack_count - def->first_attack;
+    return def->attack_count < available ? def->attack_count : available;
+}
+
+static uint32_t attack_weight(const struct rvn_char_attack *atk)
+{
+    return atk->weight_pct > 0 ? (uint32_t)atk->weight_pct : 100u;
+}
+
+static uint64_t roll_attack_weight(struct rvn_rng *rng, uint64_t total)
+{
+    if (total <= UINT32_MAX)
+        return rvn_rng_below(rng, (uint32_t)total);
+    uint64_t limit = UINT64_MAX - UINT64_MAX % total;
+    uint64_t roll;
+    do {
+        roll = rvn_rng_next(rng);
+    } while (roll >= limit);
+    return roll % total;
+}
+
+static int selectable_attack(const struct rvn_char_attack *atk)
+{
+    return !(atk->flags & (RVN_CA_MAGICATTACK | RVN_CA_DEATH |
+                           RVN_CA_ACTION | RVN_CA_ATTACKSTUN | RVN_CA_ATTACKDOWN)) &&
+           !eq_ci(atk->anim_name, "sunsetflipper");
+}
+
+static int normal_melee_attack(const struct rvn_char_attack *atk,
+                               const struct rvn_combatant *att)
+{
+    return selectable_attack(atk) && !(atk->flags & RVN_CA_PLAYANIM) &&
+           (atk->weapon_mask & att->weapon_mask) != 0u;
+}
+
+static int melee_attack_score(const struct rvn_char_attack *atk,
+                              const struct rvn_combatant *att, int32_t button,
+                              int32_t dist)
+{
+    if (!normal_melee_attack(atk, att))
         return -1;
+    int chained = atk->chain_name[0] != '\0';
+    if (chained && (att->combo_step <= 1u || !eq_ci(atk->chain_name, att->last_attack)))
+        return -1;
+    return 8 * chained + 4 * (atk->is_fatigue_attack == (att->stamina < 12)) +
+           2 * (atk->button == button || atk->button == 0) +
+           4 * (button >= 4 && (atk->flags & RVN_CA_SPECIAL)) +
+           (dist >= atk->select_min_dist && dist <= atk->select_max_dist);
+}
+
+static int npc_opener_ok(const struct rvn_char_attack *atk,
+                         const struct rvn_combatant *att, int32_t dist,
+                         int allow_playanim, int check_stamina)
+{
+    if (!selectable_attack(atk) || atk->chain_name[0] ||
+        (atk->select_max_dist > 0 &&
+         (dist < atk->select_min_dist || dist > atk->select_max_dist)))
+        return 0;
+    if (atk->flags & RVN_CA_PLAYANIM)
+        return allow_playanim && !att->last_was_playanim && atk->weight_pct > 0;
+    if (!(atk->weapon_mask & att->weapon_mask))
+        return 0;
+    return !check_stamina ||
+           (atk->is_fatigue_attack
+            ? att->stamina <= (atk->stamina_cost > 0 ? atk->stamina_cost : 12)
+            : att->stamina >= atk->stamina_cost);
+}
+
+static uint32_t pick_npc_melee(const struct rvn_char_catalog *chars,
+                               const struct rvn_char_def *def, uint32_t count,
+                               const struct rvn_combatant *att, int32_t dist,
+                               int check_stamina, struct rvn_rng *rng)
+{
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t idx = def->first_attack + i;
+        const struct rvn_char_attack *atk = &chars->attacks[idx];
+        if (!npc_opener_ok(atk, att, dist, 0, check_stamina))
+            continue;
+        if (!rng)
+            return idx;
+        total += attack_weight(atk);
+    }
+    if (!total)
+        return UINT32_MAX;
+
+    uint64_t roll = roll_attack_weight(rng, total);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t idx = def->first_attack + i;
+        const struct rvn_char_attack *atk = &chars->attacks[idx];
+        if (!npc_opener_ok(atk, att, dist, 0, check_stamina))
+            continue;
+        uint32_t weight = attack_weight(atk);
+        if (roll < weight)
+            return idx;
+        roll -= weight;
+    }
+    return UINT32_MAX;
+}
+
+static void begin_attack(struct rvn_combatant *att, uint32_t idx,
+                         const struct rvn_char_attack *atk)
+{
+    uint32_t total = 8;
+    int32_t cost = 10;
+    att->active_is_playanim = (atk && (atk->flags & RVN_CA_PLAYANIM) != 0u) ? 1u : 0u;
+    att->last_was_playanim = att->active_is_playanim;
+    if (atk) {
+        uint32_t impact = atk->impact_tick > 0 ? (uint32_t)atk->impact_tick : 2u;
+        total = atk->next_wait_ticks > 0 && (uint32_t)atk->next_wait_ticks > impact
+            ? (uint32_t)atk->next_wait_ticks : impact + 3u;
+        cost = atk->stamina_cost > 0 ? atk->stamina_cost : 0;
+    }
+    att->active_attack = idx;
+    att->stamina = att->stamina > cost ? att->stamina - cost : 0;
+    if (att->active_is_playanim)
+        total = atk->next_wait_ticks > 0 ? (uint32_t)atk->next_wait_ticks : 14u;
+    att->state = att->active_is_playanim ? RVN_COMBAT_RECOVERY : RVN_COMBAT_WINDUP;
+    att->state_tick = 0;
+    att->state_duration = total;
+    att->hit_resolved = att->active_is_playanim;
+    att->stamina_wait_tick = 0;
+    att->anim_frame = 0;
+    ++att->attacks_started;
+    copy_text(att->anim_state, sizeof att->anim_state,
+              atk && (att->active_is_playanim || atk->anim_name[0]) ? atk->anim_name : "attack");
+    if (!att->active_is_playanim)
+        copy_text(att->last_attack, sizeof att->last_attack, att->anim_state);
+}
+
+int rvn_combat_start_attack_rng(struct rvn_combatant *att,
+                                const struct rvn_char_catalog *chars, uint8_t button,
+                                int32_t dist_to_target, struct rvn_rng *rng)
+{
+    if (!att || att->paralyze_ticks > 0)
+        return -1;
+    uint8_t prior_combo_step = att->combo_step;
     if (att->state == RVN_COMBAT_IDLE)
         att->combo_step = 1;
     else if (att->state == RVN_COMBAT_RECOVERY && att->combo_step > 0 &&
@@ -217,54 +366,197 @@ int rvn_combat_start_attack(struct rvn_combatant *att,
     else
         return -1;
 
-    int32_t want_btn = button == 2 || button == 3 ? button : att->combo_step;
+    int32_t want_btn = (button >= 2 && button <= 6) ? button : att->combo_step;
     const struct rvn_char_def *def = char_at(chars, att->char_idx);
-    uint32_t best = UINT32_MAX;
-    int best_score = -1;
-    if (def && chars->attacks && def->first_attack < chars->attack_count) {
-        uint32_t available = chars->attack_count - def->first_attack;
-        for (uint32_t i = 0; i < def->attack_count && i < available; ++i) {
-            uint32_t idx = def->first_attack + i;
-            const struct rvn_char_attack *atk = &chars->attacks[idx];
-            if (!(atk->weapon_mask & att->weapon_mask))
-                continue;
-            int score = 4 * (atk->is_fatigue_attack == (att->stamina < 12)) +
-                        2 * (atk->button == want_btn || atk->button == 0) +
-                        (dist_to_target >= atk->select_min_dist &&
-                         dist_to_target <= atk->select_max_dist);
-            if (score > best_score) {
-                best_score = score;
-                best = idx;
+    uint32_t count = available_attacks(chars, def);
+    if (!att->is_player && button == 0 && def && count > 0) {
+        if (rng) {
+            uint32_t roll = 1u + rvn_rng_below(rng, 50u);
+            roll += 1u + rvn_rng_below(rng, 50u);
+            for (uint64_t attempt = 0; attempt < 2ull * count; ++attempt) {
+                uint32_t idx = def->first_attack + rvn_rng_below(rng, count);
+                const struct rvn_char_attack *atk = &chars->attacks[idx];
+                if (npc_opener_ok(atk, att, dist_to_target, 1, 1) && attack_weight(atk) >= roll) {
+                    begin_attack(att, idx, atk);
+                    return 0;
+                }
             }
         }
+        uint32_t idx = pick_npc_melee(chars, def, count, att, dist_to_target, 1, rng);
+        if (idx == UINT32_MAX)
+            idx = pick_npc_melee(chars, def, count, att, dist_to_target, 0, rng);
+        if (idx != UINT32_MAX) {
+            begin_attack(att, idx, &chars->attacks[idx]);
+            return 0;
+        }
+        if (!att->last_was_playanim) {
+            for (uint32_t i = 0; i < count; ++i) {
+                idx = def->first_attack + i;
+                const struct rvn_char_attack *atk = &chars->attacks[idx];
+                if ((atk->flags & RVN_CA_PLAYANIM) &&
+                    npc_opener_ok(atk, att, dist_to_target, 1, 0)) {
+                    begin_attack(att, idx, atk);
+                    return 0;
+                }
+            }
+        }
+        att->combo_step = prior_combo_step;
+        return -1;
     }
-    const struct rvn_char_attack *atk = attack_at(chars, best);
-    uint32_t total = 8;
-    int32_t cost = 10;
-    if (atk) {
-        uint32_t impact = atk->impact_tick > 0 ? (uint32_t)atk->impact_tick : 2u;
-        total = atk->next_wait_ticks > 0 && (uint32_t)atk->next_wait_ticks > impact
-            ? (uint32_t)atk->next_wait_ticks : impact + 3u;
-        cost = atk->stamina_cost > 0 ? atk->stamina_cost : 0;
+    uint32_t best = UINT32_MAX;
+    int best_score = -1;
+    uint64_t total_weight = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t idx = def->first_attack + i;
+        const struct rvn_char_attack *atk = &chars->attacks[idx];
+        int score = melee_attack_score(atk, att, want_btn, dist_to_target);
+        if (score > best_score) {
+            best_score = score;
+            best = idx;
+            total_weight = 0;
+        }
+        if (rng && score >= 0 && score == best_score)
+            total_weight += attack_weight(atk);
     }
-    att->active_attack = best;
-    att->stamina = att->stamina > cost ? att->stamina - cost : 0;
-    att->state = RVN_COMBAT_WINDUP;
-    att->state_tick = 0;
-    att->state_duration = total;
-    att->hit_resolved = 0;
-    att->stamina_wait_tick = 0;
-    att->anim_frame = 0;
-    ++att->attacks_started;
-    copy_text(att->anim_state, sizeof att->anim_state,
-              atk && atk->anim_name[0] ? atk->anim_name : "attack");
+    if (total_weight) {
+        uint64_t roll = roll_attack_weight(rng, total_weight);
+        uint32_t end = def->first_attack + count;
+        for (uint32_t idx = best; idx < end; ++idx) {
+            const struct rvn_char_attack *atk = &chars->attacks[idx];
+            if (melee_attack_score(atk, att, want_btn, dist_to_target) != best_score)
+                continue;
+            uint32_t weight = attack_weight(atk);
+            if (roll < weight) {
+                best = idx;
+                break;
+            }
+            roll -= weight;
+        }
+    }
+    begin_attack(att, best, attack_at(chars, best));
+    return 0;
+}
+
+int rvn_combat_start_attack(struct rvn_combatant *att,
+                            const struct rvn_char_catalog *chars, uint8_t button,
+                            int32_t dist_to_target)
+{
+    return rvn_combat_start_attack_rng(att, chars, button, dist_to_target, NULL);
+}
+
+int rvn_combat_start_named_attack(struct rvn_combatant *att,
+                                  const struct rvn_char_catalog *chars,
+                                  const char *anim_name)
+{
+    if (!att || att->paralyze_ticks > 0 || !anim_name || !*anim_name ||
+        (att->state != RVN_COMBAT_IDLE && att->state != RVN_COMBAT_RECOVERY))
+        return -1;
+
+    const struct rvn_char_def *def = char_at(chars, att->char_idx);
+    uint32_t count = available_attacks(chars, def);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t idx = def->first_attack + i;
+        const struct rvn_char_attack *atk = &chars->attacks[idx];
+        if (eq_ci(atk->anim_name, anim_name)) {
+            att->combo_step = att->state == RVN_COMBAT_IDLE ? 1u :
+                att->combo_step < 3u ? att->combo_step + 1u : 3u;
+            begin_attack(att, idx, atk);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int start_auto_combo(struct rvn_combatant *att, const struct rvn_char_catalog *chars)
+{
+    const struct rvn_char_attack *previous = attack_at(chars, att->active_attack);
+    if (!previous || !(previous->flags & RVN_CA_AUTOCOMBO) || att->combo_step >= 8u)
+        return 0;
+
+    const struct rvn_char_def *def = char_at(chars, att->char_idx);
+    uint32_t count = available_attacks(chars, def);
+    uint32_t next = UINT32_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t idx = def->first_attack + i;
+        const struct rvn_char_attack *atk = &chars->attacks[idx];
+        if (!normal_melee_attack(atk, att))
+            continue;
+        if (atk->chain_name[0] && eq_ci(atk->chain_name, previous->anim_name)) {
+            next = idx;
+            break;
+        }
+        if (next == UINT32_MAX && !atk->chain_name[0] &&
+            previous->button > 0 && previous->button < 3 &&
+            atk->button == previous->button + 1)
+            next = idx;
+    }
+    if (next == UINT32_MAX)
+        return 0;
+    ++att->combo_step;
+    begin_attack(att, next, &chars->attacks[next]);
+    return 1;
+}
+
+static int magic_attack_matches(const struct rvn_char_attack *atk,
+                                const struct rvn_combatant *caster,
+                                int32_t dist, int walk_mode)
+{
+    if (!(atk->flags & RVN_CA_MAGICATTACK) ||
+        ((atk->flags & RVN_CA_WALKMODE) != 0u) != (walk_mode != 0) ||
+        dist < atk->select_min_dist || dist > atk->select_max_dist)
+        return 0;
+    switch (atk->mastat_kind) {
+    case 0:
+    case RVN_MASTAT_NONE: return 1;
+    case RVN_MASTAT_HEALTHLT: return caster->hp < atk->mastat_val;
+    case RVN_MASTAT_HEALTHGT: return caster->hp > atk->mastat_val;
+    case RVN_MASTAT_MANALT: return caster->mana < atk->mastat_val;
+    case RVN_MASTAT_MANAGT: return caster->mana > atk->mastat_val;
+    default: return 0;
+    }
+}
+
+int rvn_combat_select_magic_attack(const struct rvn_combatant *caster,
+                                  const struct rvn_char_catalog *chars,
+                                  int32_t dist, int walk_mode, struct rvn_rng *rng,
+                                  const struct rvn_char_attack **out_atk)
+{
+    if (!out_atk || !caster)
+        return 0;
+    const struct rvn_char_def *def = char_at(chars, caster->char_idx);
+    uint32_t count = available_attacks(chars, def);
+    uint64_t total_weight = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct rvn_char_attack *atk = &chars->attacks[def->first_attack + i];
+        if (!magic_attack_matches(atk, caster, dist, walk_mode))
+            continue;
+        if (!rng) {
+            *out_atk = atk;
+            return 1;
+        }
+        total_weight += attack_weight(atk);
+    }
+    if (!total_weight)
+        return 0;
+    uint64_t roll = roll_attack_weight(rng, total_weight);
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct rvn_char_attack *atk = &chars->attacks[def->first_attack + i];
+        if (!magic_attack_matches(atk, caster, dist, walk_mode))
+            continue;
+        uint32_t weight = attack_weight(atk);
+        if (roll < weight) {
+            *out_atk = atk;
+            return 1;
+        }
+        roll -= weight;
+    }
     return 0;
 }
 
 int rvn_combat_start_block(struct rvn_combatant *c,
                            const struct rvn_char_catalog *chars, struct rvn_rng *rng)
 {
-    if (!c || c->state != RVN_COMBAT_IDLE)
+    if (!c || c->paralyze_ticks > 0 || c->state != RVN_COMBAT_IDLE)
         return -1;
     const struct rvn_char_def *def = char_at(chars, c->char_idx);
     int64_t duration = def && def->block_min_ticks > 0 ? def->block_min_ticks : 10;
@@ -408,7 +700,8 @@ static uint32_t melee_target(const struct rvn_combatant *actors, uint32_t count,
     rvn_nav_facing_unit(att->facing, &fx, &fy);
     for (uint32_t j = 0; j < count; ++j) {
         const struct rvn_combatant *other = &actors[j];
-        if (j == index || other->hp <= 0 || other->state == RVN_COMBAT_DEAD)
+        if (j == index || other->hp <= 0 || other->state == RVN_COMBAT_DEAD ||
+            (other->boss_flags & RVN_CF_INVULNERABLE))
             continue;
         int64_t dz = (int64_t)other->z - att->z;
         if (dz < -RVN_COMBAT_MAX_Z_REACH || dz > RVN_COMBAT_MAX_Z_REACH)
@@ -419,7 +712,8 @@ static uint32_t melee_target(const struct rvn_combatant *actors, uint32_t count,
             continue;
         int64_t dist = dx * dx + dy * dy;
         if (dist < min * min || dist > max * max || dist >= nearest ||
-            !in_strike_arc(fx, fy, dx, dy, dist, atk ? atk->hit_angle : 128))
+            ((!atk || dist > 100) &&
+             !in_strike_arc(fx, fy, dx, dy, dist, atk ? atk->hit_angle : 128)))
             continue;
         const struct rvn_char_def *other_def = char_at(chars, other->char_idx);
         if (def && other_def ? !rvn_char_is_hostile(def, other_def, allow_pvp)
@@ -452,7 +746,7 @@ static int64_t melee_damage(const struct rvn_combatant *att,
                        (int64_t)att->weapon_damage_mod -
                        (target_def ? target_def->damage_mods[1] : 0);
     int64_t base = weapon * (modifier / 100) + weapon * (modifier % 100) / 100 -
-                   target->armor_prot;
+                   target->armor_prot - (target->shield_ticks > 0 ? 15 : 0);
     int64_t strength = 100 + (int64_t)att->strength_mod;
     if (base <= 0 || strength <= 0)
         return 1;
@@ -477,6 +771,28 @@ static const struct rvn_char_impact *find_impact(const struct rvn_char_catalog *
     return NULL;
 }
 
+static int64_t knockback_distance(int64_t dx, int64_t dy)
+{
+    const uint64_t squared = (uint64_t)(dx * dx + dy * dy);
+    uint64_t remainder = squared;
+    uint64_t root = 0;
+    for (uint64_t bit = UINT64_C(1) << 62; bit; bit >>= 2) {
+        if (remainder >= root + bit) {
+            remainder -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+    }
+    return (int64_t)(root + (remainder != 0));
+}
+
+static int abs_octant_diff(enum rvn_facing a, enum rvn_facing b)
+{
+    unsigned int diff = ((unsigned int)a - (unsigned int)b) & 7u;
+    return (int)(diff > 4u ? 8u - diff : diff);
+}
+
 static void melee_hit(struct rvn_combatant *att, struct rvn_combatant *target,
                       const struct rvn_combat_rules *r, const struct rvn_char_catalog *chars,
                       const struct rvn_char_def *att_def, const struct rvn_char_attack *atk,
@@ -485,9 +801,11 @@ static void melee_hit(struct rvn_combatant *att, struct rvn_combatant *target,
     const struct rvn_char_def *def = char_at(chars, target->char_idx);
     int32_t fx, fy;
     rvn_nav_facing_unit(target->facing, &fx, &fy);
-    int facing = fx * ((int64_t)att->x - target->x) +
-                 fy * ((int64_t)att->y - target->y) >= 0;
-    int blocking = target->state == RVN_COMBAT_BLOCK;
+    int64_t dx = (int64_t)att->x - target->x;
+    int64_t dy = (int64_t)att->y - target->y;
+    /* A 96/256 strike arc has a 67.5-degree half-angle and a Q10 weight of 150. */
+    int facing = in_strike_arc(fx, fy, dx, dy, dx * dx + dy * dy, 96);
+    int blocking = target->paralyze_ticks == 0 && target->state == RVN_COMBAT_BLOCK;
     if (facing && target->state == RVN_COMBAT_IDLE && def && rng &&
         def->block_chance > 0 && rvn_rng_below(rng, 100) < (uint32_t)def->block_chance)
         blocking = rvn_combat_start_block(target, chars, rng) == 0;
@@ -499,20 +817,51 @@ static void melee_hit(struct rvn_combatant *att, struct rvn_combatant *target,
     int64_t mods = (int64_t)r->tohit_center + att->attack_mod - target->defense_mod;
     if (atk)
         mods += (int64_t)atk->attack_skill + atk->weapon_skill;
-    if (blocking)
-        mods -= r->tohit_block;
+    enum rvn_facing toward = rvn_nav_facing_from_delta(
+        clamp_i32(dx, INT32_MIN, INT32_MAX), clamp_i32(dy, INT32_MIN, INT32_MAX));
+    if (blocking) {
+        mods -= abs_octant_diff(target->facing, toward) <= 2
+                    ? r->tohit_block : r->tohit_block / 2;
+    }
     if (!facing)
         mods += r->tohit_face;
     int32_t tohit = clamp_i32(add_sat(add_sat(off_level, -def_level), mods), 5, 95);
     uint32_t roll = rng ? rvn_rng_below(rng, 100) : 0;
     if (roll >= (uint32_t)tohit) {
-        if (blocking)
+        att->invis_ticks = 0u;
+        if (blocking) {
             ++target->hits_blocked;
+            if (atk && atk->block_state[0])
+                copy_text(att->anim_state, sizeof att->anim_state, atk->block_state);
+        }
         return;
     }
     int64_t damage = melee_damage(att, target, att_def, def, atk);
+    if (target->boss_flags & RVN_CF_HALFDAMAGE_PHYS)
+        damage /= 2;
+    if (target->boss_flags & RVN_CF_ARMORED)
+        damage /= 7;
+    if (target->hp > 0 && (dx != 0 || dy != 0) &&
+        abs_octant_diff(target->facing, toward) >= 3 &&
+        abs_octant_diff(att->facing, target->facing) <= 1 &&
+        (att->invis_ticks > 0 || att->stealth_bonus >= 10 ||
+         (att->weapon_mask & RVN_WM_KNIFE) != 0u)) {
+        if (att->invis_ticks > 0 || (att->weapon_mask & RVN_WM_KNIFE) != 0u)
+            damage = add_sat(damage, damage);
+        else
+            damage = add_sat(damage, damage / 2);
+    }
+    att->invis_ticks = 0u;
     ++att->hits_landed;
-    target->hp = target->hp > damage ? target->hp - (int32_t)damage : 0;
+    int32_t old_hp = target->hp;
+    int32_t min_hp = (target->boss_flags & RVN_CF_NODIE) ? 1 : 0;
+    target->last_hit_fatal = 0u;
+    target->hp = target->hp - min_hp >= damage ? target->hp - (int32_t)damage : min_hp;
+    int32_t dealt = old_hp - target->hp;
+    if (target->hp == 0 && old_hp > 0 && att->is_player &&
+        ((atk && (atk->flags & (RVN_CA_SPECIAL | RVN_CA_DEATH)) != 0u) ||
+         (target->max_hp > 0 && dealt >= target->max_hp / 3)))
+        target->last_hit_fatal = 1u;
     if (target->hp > 0 && att->weapon_poison > 0) {
         int64_t net = (int64_t)att->weapon_poison - (int64_t)target->poison_resist;
         if (net > 0) {
@@ -525,9 +874,29 @@ static void melee_hit(struct rvn_combatant *att, struct rvn_combatant *target,
                   atk && atk->death_state[0] ? atk->death_state : "death");
         return;
     }
+    if (target->boss_flags & RVN_CF_NO_STAGGER)
+        return;
     const struct rvn_char_impact *imp = find_impact(chars, atk, damage);
-    set_state(target, RVN_COMBAT_IMPACT, imp && imp->loop_ticks > 0 ? (uint32_t)imp->loop_ticks : 6u,
+    uint32_t dur = imp && imp->loop_ticks > 0 ? (uint32_t)imp->loop_ticks :
+                   imp && (imp->flags & (RVN_CAI_STUN | RVN_CAI_KNOCKDOWN)) ? 24u : 6u;
+    set_state(target, RVN_COMBAT_IMPACT, dur,
               imp && imp->anim_name[0] ? imp->anim_name : "impact");
+    if (imp && (imp->snap_dist > 0 || (imp->flags & RVN_CAI_FLYBACK)) &&
+        !(atk && (atk->flags & RVN_CA_NOPUSH))) {
+        dx = -dx;
+        dy = -dy;
+        if (!dx && !dy) {
+            rvn_nav_facing_unit(att->facing, &fx, &fy);
+            dx = fx;
+            dy = fy;
+        }
+        int32_t push = imp->snap_dist > 0 ? imp->snap_dist : 24;
+        uint8_t ticks = imp->snap_ticks > 0 ? (uint8_t)clamp_i32(imp->snap_ticks, 1, 12) : 6u;
+        int64_t scale = knockback_distance(dx, dy) * ticks;
+        target->knockback_dx = (int16_t)clamp_i32(dx * push / scale, INT16_MIN, INT16_MAX);
+        target->knockback_dy = (int16_t)clamp_i32(dy * push / scale, INT16_MIN, INT16_MAX);
+        target->knockback_ticks = ticks;
+    }
 }
 
 void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
@@ -542,8 +911,33 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
         rvn_combat_rules_defaults(&defaults);
         rules = &defaults;
     }
+    const int32_t poison_period = rules->poison_period > 0 ? rules->poison_period : 6;
+    const int32_t poison_dmg_pct = rules->poison_damage;
+    /* Apply queued pushes before resolving new hits, regardless of actor order. */
     for (uint32_t i = 0; i < count; ++i) {
         struct rvn_combatant *c = &actors[i];
+        if (!c->knockback_ticks || c->hp <= 0 || c->state == RVN_COMBAT_DEAD)
+            continue;
+        c->x = clamp_i32((int64_t)c->x + c->knockback_dx, INT32_MIN, INT32_MAX);
+        c->y = clamp_i32((int64_t)c->y + c->knockback_dy, INT32_MIN, INT32_MAX);
+        if (--c->knockback_ticks == 0) {
+            c->knockback_dx = 0;
+            c->knockback_dy = 0;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        struct rvn_combatant *c = &actors[i];
+        int paralyzed = c->paralyze_ticks > 0;
+        if (c->iced_ticks > 0)
+            --c->iced_ticks;
+        if (c->paralyze_ticks > 0)
+            --c->paralyze_ticks;
+        if (c->invis_ticks > 0)
+            --c->invis_ticks;
+        if (c->shield_ticks > 0)
+            --c->shield_ticks;
+        if (c->light_ticks > 0)
+            --c->light_ticks;
         if (c->hp <= 0 && c->state != RVN_COMBAT_DEAD) {
             c->hp = 0;
             set_state(c, RVN_COMBAT_DEAD, c->state_duration, "death");
@@ -552,8 +946,18 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
             continue;
         if (c->poison_ticks > 0) {
             --c->poison_ticks;
-            if ((c->poison_ticks % 6) == 0) {
-                --c->hp;
+            if (poison_dmg_pct > 0 && (c->poison_ticks % poison_period) == 0 &&
+                !(c->boss_flags & RVN_CF_INVULNERABLE)) {
+                /* The default 100 deducts 1 HP per interval. */
+                int32_t pdmg = poison_dmg_pct / 100;
+                if (pdmg < 1) pdmg = 1;
+                int32_t min_hp = (c->boss_flags & RVN_CF_NODIE) ? 1 : 0;
+                int32_t next_hp = c->hp;
+                if (next_hp > min_hp) {
+                    next_hp -= pdmg;
+                    if (next_hp < min_hp) next_hp = min_hp;
+                }
+                c->hp = next_hp;
                 if (c->hp <= 0) {
                     c->hp = 0;
                     set_state(c, RVN_COMBAT_DEAD, c->state_duration, "death");
@@ -561,11 +965,26 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
                 }
             }
         }
+        if (paralyzed) {
+            c->hold_block = 0u;
+            if (c->state == RVN_COMBAT_BLOCK)
+                set_state(c, RVN_COMBAT_IDLE, 0, "stand");
+            continue;
+        }
         if (c->state == RVN_COMBAT_IDLE) {
+            if (c->hold_block && c->stamina > 0 && rvn_combat_start_block(c, chars, rng) == 0)
+                continue;
             idle_step(c, rules);
             continue;
         }
         ++c->state_tick;
+        if (c->state == RVN_COMBAT_BLOCK && c->hold_block && c->stamina > 0) {
+            ++c->regen_tick;
+            if (c->regen_tick % 10u == 0u)
+                --c->stamina;
+            if (c->stamina > 0 && c->state_tick >= c->state_duration)
+                c->state_tick = c->state_duration > 1u ? c->state_duration - 1u : 0u;
+        }
         c->anim_frame = c->state_tick / 2u;
         if (c->state == RVN_COMBAT_WINDUP) {
             const struct rvn_char_attack *atk = attack_at(chars, c->active_attack);
@@ -576,6 +995,9 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
                 uint32_t target = melee_target(actors, count, i, chars, def, atk, allow_pvp);
                 if (target != UINT32_MAX)
                     melee_hit(c, &actors[target], rules, chars, def, atk, rng);
+                else if (atk && !(atk->flags & RVN_CA_NOMISS) && atk->miss_state[0])
+                    copy_text(c->anim_state, sizeof c->anim_state, atk->miss_state);
+                c->invis_ticks = 0u;
                 c->state_duration = c->state_duration > c->state_tick
                     ? c->state_duration - c->state_tick : 1u;
                 c->state = RVN_COMBAT_RECOVERY;
@@ -583,8 +1005,12 @@ void rvn_combat_step(struct rvn_combatant *actors, uint32_t count,
             }
         } else if ((c->state == RVN_COMBAT_RECOVERY || c->state == RVN_COMBAT_BLOCK ||
                     c->state == RVN_COMBAT_IMPACT) && c->state_tick >= c->state_duration) {
+            if (c->state == RVN_COMBAT_RECOVERY && !c->active_is_playanim &&
+                !c->is_player && start_auto_combo(c, chars))
+                continue;
             set_state(c, RVN_COMBAT_IDLE, 0, "stand");
             c->active_attack = UINT32_MAX;
+            c->active_is_playanim = 0u;
             c->hit_resolved = 0;
         }
     }
@@ -611,6 +1037,9 @@ int rvn_combat_rules_load_buf(const uint8_t *buf, size_t len,
         {"HEALTHDATA", 3, {&tmp.health_per_level, &tmp.health_regen_pct, &tmp.health_regen_period}},
         {"FATIGUEDATA", 3, {&tmp.fatigue_wait, &tmp.fatigue_regen, &tmp.fatigue_per_level}},
         {"MANADATA", 3, {&tmp.mana_per_level, &tmp.mana_regen_pct, &tmp.mana_regen_period}},
+        {"POISONDATA", 2, {&tmp.poison_period, &tmp.poison_damage}},
+        {"DAYLENGTH", 1, {&tmp.day_length}},
+        {"TWILIGHT", 2, {&tmp.twilight_len, &tmp.twilight_steps}},
         {"TOHITCENTER", 1, {&tmp.tohit_center}},
         {"TOHITRANGECHAR", 1, {&tmp.tohit_range_char}},
         {"TOHITRANGEPLYR", 1, {&tmp.tohit_range_plyr}},
@@ -679,11 +1108,19 @@ uint64_t rvn_char_catalog_hash(const struct rvn_char_catalog *cat)
         HASH_U32(health); HASH_U32(fatigue); HASH_U32(mana);
         HASH_U32(has_health); HASH_U32(has_fatigue); HASH_U32(has_mana);
         HASH_U32(first_attack); HASH_U32(attack_count);
+        HASH_U32(magic_freq_min); HASH_U32(magic_freq_max); HASH_U32(no_paralyze);
+        HASH_U32(sight_min); HASH_U32(sight_max); HASH_U32(sight_range); HASH_U32(sight_angle);
+        HASH_U32(hear_min); HASH_U32(hear_max); HASH_U32(hear_range);
+        HASH_U32(combat_range_exit); HASH_U32(weapon_type); HASH_U32(has_weapon_type);
+        HASH_U32(retreat_at_hp); HASH_U32(retreat_at_mana); HASH_U32(retreat_for_ticks);
+        HASH_U32(bow_wait_ticks); HASH_U32(armor_val); HASH_U32(defense_mod);
+        HASH_U32(attack_mod); HASH_U32(poison_chance);
+        HASH_U32(walk_speed); HASH_U32(run_speed); HASH_U32(combat_walk_speed);
     }
     for (uint32_t i = 0; i < cat->attack_count; ++i) {
         const struct rvn_char_attack *entry = &cat->attacks[i];
         HASH_TEXT(anim_name); HASH_TEXT(response_state); HASH_TEXT(block_state);
-        HASH_TEXT(miss_state); HASH_TEXT(death_state);
+        HASH_TEXT(miss_state); HASH_TEXT(death_state); HASH_TEXT(chain_name);
         HASH_U32(flags); HASH_U32(weapon_mask); HASH_U32(button);
         HASH_U32(block_ticks); HASH_U32(impact_tick);
         HASH_U32(next_wait_ticks); HASH_U32(chain_expire_ticks);
@@ -693,6 +1130,7 @@ uint64_t rvn_char_catalog_hash(const struct rvn_char_catalog *cat)
         HASH_U32(weapon_skill); HASH_U32(weight_pct);
         HASH_U32(swipe_start); HASH_U32(swipe_end); HASH_U32(is_fatigue_attack);
         HASH_U32(first_impact); HASH_U32(impact_count);
+        HASH_TEXT(spell_name); HASH_U32(mastat_kind); HASH_U32(mastat_val);
     }
     for (uint32_t i = 0; i < cat->impact_count; ++i) {
         const struct rvn_char_impact *entry = &cat->impacts[i];
@@ -722,10 +1160,16 @@ void rvn_combat_hash(const struct rvn_combatant *actors, uint32_t count,
         HASH_U32(poison_resist); HASH_U32(poison_ticks);
         HASH_U32(state); HASH_U32(state_tick);
         HASH_U32(state_duration); HASH_U32(active_attack); HASH_U32(combo_step); HASH_U32(hit_resolved);
+        HASH_U32(last_was_playanim); HASH_U32(active_is_playanim);
+        HASH_U32(knockback_dx); HASH_U32(knockback_dy); HASH_U32(knockback_ticks);
         HASH_U32(regen_tick); HASH_U32(stamina_wait_tick); HASH_U32(attacks_started);
         HASH_U32(hits_landed); HASH_U32(hits_blocked);
         rvn_hash_bytes(hs, c->anim_state, strlen(c->anim_state) + 1);
+        rvn_hash_bytes(hs, c->last_attack, strlen(c->last_attack) + 1);
         HASH_U32(anim_frame);
+        HASH_U32(boss_flags); HASH_U32(iced_ticks); HASH_U32(paralyze_ticks); HASH_U32(boss_type); HASH_U32(boss_phase);
+        HASH_U32(stealth_bonus); HASH_U32(invis_ticks); HASH_U32(shield_ticks);
+        HASH_U32(light_ticks); HASH_U32(hold_block);
 #undef HASH_U32
     }
 }
@@ -788,9 +1232,22 @@ static int catalog_atom(struct catalog_expr *e, unsigned depth, uint32_t *out)
         return 0;
     }
     if (e->def->tokens[tok].kind == RVN_DEF_TOK_IDENT) {
+        static const struct catalog_symbol mastats[] = {
+            {"MASTAT_NONE", RVN_MASTAT_NONE},
+            {"MASTAT_HEALTHLT", RVN_MASTAT_HEALTHLT},
+            {"MASTAT_HEALTHGT", RVN_MASTAT_HEALTHGT},
+            {"MASTAT_MANALT", RVN_MASTAT_MANALT},
+            {"MASTAT_MANAGT", RVN_MASTAT_MANAGT}
+        };
         for (size_t i = e->symbol_count; i > 0; --i) {
             if (eq_ci(text, e->symbols[i - 1].name)) {
                 *out = e->symbols[i - 1].val;
+                return 0;
+            }
+        }
+        for (size_t i = 0; i < sizeof mastats / sizeof mastats[0]; ++i) {
+            if (eq_ci(text, mastats[i].name)) {
+                *out = mastats[i].val;
                 return 0;
             }
         }
@@ -933,6 +1390,25 @@ static int catalog_property(const struct catalog_expr *e, struct rvn_char_def *c
         return catalog_list(e->def, args, c->enemies, sizeof c->enemies);
     if (eq_ci(kw, "FLAGS"))
         return args.count ? catalog_value(e, args, &c->flags) : 0;
+    if (eq_ci(kw, "NOPARALYZE")) {
+        c->no_paralyze = 1u;
+        return 0;
+    }
+    if (eq_ci(kw, "COMBATRANGE")) {
+        int32_t *fields[] = {&c->combat_range, &c->combat_range_exit};
+        if (catalog_ints(e, cols, fields, 2) != 0)
+            return -1;
+        if (!cols[1].count)
+            c->combat_range_exit = clamp_i32((int64_t)c->combat_range + 64, INT32_MIN, INT32_MAX);
+        return 0;
+    }
+    if (eq_ci(kw, "WEAPONTYPE") && cols[0].count) {
+        int32_t *fields[] = {&c->weapon_type};
+        if (catalog_ints(e, cols, fields, 1) != 0)
+            return -1;
+        c->has_weapon_type = 1u;
+        return 0;
+    }
 
     const struct {
         const char *key;
@@ -946,9 +1422,22 @@ static int catalog_property(const struct catalog_expr *e, struct rvn_char_def *c
         {"WEAPONDAMAGE", 1, {&c->weapon_damage}},
         {"BLOCK", 3, {&c->block_chance, &c->block_min_ticks, &c->block_max_ticks}},
         {"ATTACKFREQ", 2, {&c->attack_freq_min, &c->attack_freq_max}},
-        {"COMBATRANGE", 1, {&c->combat_range}},
+        {"MAGICFREQ", 2, {&c->magic_freq_min, &c->magic_freq_max}},
         {"MAXATTACKRANGE", 1, {&c->max_attack_range}},
-        {"RUNFATIGUE", 2, {&c->run_fatigue_rate, &c->run_fatigue_max}}
+        {"RUNFATIGUE", 2, {&c->run_fatigue_rate, &c->run_fatigue_max}},
+        {"SIGHT", 4, {&c->sight_min, &c->sight_max, &c->sight_range, &c->sight_angle}},
+        {"HEARING", 3, {&c->hear_min, &c->hear_max, &c->hear_range}},
+        {"RETREATAT", 1, {&c->retreat_at_hp}},
+        {"RETREATATMANA", 1, {&c->retreat_at_mana}},
+        {"RETREATFOR", 1, {&c->retreat_for_ticks}},
+        {"BOWWAIT", 1, {&c->bow_wait_ticks}},
+        {"ARMOR", 1, {&c->armor_val}},
+        {"DEFENSEMOD", 1, {&c->defense_mod}},
+        {"ATTACKMOD", 1, {&c->attack_mod}},
+        {"POISONCHANCE", 1, {&c->poison_chance}},
+        {"WALKSPEED", 1, {&c->walk_speed}},
+        {"RUNSPEED", 1, {&c->run_speed}},
+        {"COMBATWALKSPEED", 1, {&c->combat_walk_speed}}
     };
     for (size_t i = 0; i < sizeof props / sizeof props[0]; ++i) {
         if (eq_ci(kw, props[i].key))
@@ -993,11 +1482,30 @@ static int catalog_attack(const struct catalog_expr *e, const struct col_span co
         catalog_text(d, cols[3], a->response_state, sizeof a->response_state) != 0 ||
         catalog_text(d, cols[4], a->block_state, sizeof a->block_state) != 0 ||
         catalog_text(d, cols[5], a->miss_state, sizeof a->miss_state) != 0 ||
-        catalog_text(d, cols[6], a->death_state, sizeof a->death_state) != 0 ||
+        catalog_text(d, cols[6], a->chain_name, sizeof a->chain_name) != 0 ||
         (cols[1].count && catalog_value(e, cols[1], &a->flags) != 0) ||
         (cols[19].count && catalog_value(e, cols[19], &a->weapon_mask) != 0))
         return -1;
     return catalog_ints(e, cols, fields, sizeof fields / sizeof fields[0]);
+}
+
+static int catalog_magic_attack(const struct catalog_expr *e, const struct col_span cols[24],
+                                struct rvn_char_attack *a)
+{
+    int32_t kind = 0;
+    int32_t *fields[12] = {
+        [2] = &a->button, &a->weight_pct, &a->select_min_dist, &a->select_max_dist,
+        [10] = &kind, &a->mastat_val
+    };
+    if (catalog_text(e->def, cols[0], a->anim_name, sizeof a->anim_name) != 0 ||
+        catalog_text(e->def, cols[6], a->spell_name, sizeof a->spell_name) != 0 ||
+        (cols[1].count && catalog_value(e, cols[1], &a->flags) != 0) ||
+        catalog_ints(e, cols, fields, sizeof fields / sizeof fields[0]) != 0 ||
+        kind < 0 || kind > UINT8_MAX)
+        return -1;
+    a->flags |= RVN_CA_MAGICATTACK;
+    a->mastat_kind = (uint8_t)kind;
+    return 0;
 }
 
 static int catalog_impact(const struct catalog_expr *e, const struct col_span cols[24],
@@ -1058,8 +1566,11 @@ int rvn_char_catalog_load_buf(const uint8_t *buf, size_t len,
         tmp.chars = grown;
         struct rvn_char_def *c = &tmp.chars[tmp.char_count++];
         *c = (struct rvn_char_def){
-            .weapon_damage = 10, .combat_range = 128, .max_attack_range = 96,
-            .run_fatigue_rate = 10, .run_fatigue_max = 100, .first_attack = tmp.attack_count
+            .weapon_damage = 10, .combat_range = 128, .combat_range_exit = 192,
+            .max_attack_range = 96, .run_fatigue_rate = 10, .run_fatigue_max = 100,
+            .first_attack = tmp.attack_count,
+            .sight_min = 50, .sight_max = 100, .sight_range = 640, .sight_angle = 64,
+            .hear_min = 50, .hear_max = 100, .hear_range = 640, .bow_wait_ticks = 24
         };
         copy_text(c->name, sizeof c->name, rvn_def_tok_text(&d, nd->first_tok + 1));
 
@@ -1075,7 +1586,8 @@ int rvn_char_catalog_load_buf(const uint8_t *buf, size_t len,
             catalog_cols(&d, args, cols, sizeof cols / sizeof cols[0]);
 
             int fatigue = eq_ci(kw, "FATIGUEATTACK");
-            if (fatigue || eq_ci(kw, "ATTACK")) {
+            int magic = eq_ci(kw, "MAGICATTACK");
+            if (fatigue || magic || eq_ci(kw, "ATTACK")) {
                 grown = catalog_grow(tmp.attacks, &attack_cap, tmp.attack_count, sizeof *tmp.attacks);
                 if (!grown)
                     goto done;
@@ -1085,7 +1597,7 @@ int rvn_char_catalog_load_buf(const uint8_t *buf, size_t len,
                     .weapon_mask = RVN_WM_HAND, .is_fatigue_attack = (uint8_t)fatigue,
                     .first_impact = tmp.impact_count
                 };
-                if (catalog_attack(&e, cols, a) != 0)
+                if ((magic ? catalog_magic_attack(&e, cols, a) : catalog_attack(&e, cols, a)) != 0)
                     goto done;
                 ++c->attack_count;
             } else if (eq_ci(kw, "IMPACT")) {

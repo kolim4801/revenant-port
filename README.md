@@ -1,4 +1,4 @@
-# revenantport v0.2.1
+# revenantport v1.0.0 (Stable)
 
 revenantport is a clean-room native 64-bit reimplementation of **Revenant**
 (1999) for Linux x86_64 and ARM64, written in pure C11 with SDL2. It bundles
@@ -16,14 +16,29 @@ revenantport is a clean-room native 64-bit reimplementation of **Revenant**
 - 3D Z-buffer occlusion, area-accurate 1999 lighting, and smooth 360° steering.
 - Four-hero local co-op on a shared screen. Opt-in Endless Mode uses
   `--endless` and supports difficulty scaling through `--players 8`.
-- Reported release validation passed 49/49 CTest cases on x86_64 Release,
-  ASan+UBSan, and ARM64 musl under QEMU.
+- Reported stable release validation passed 52/52 CTest cases with synthetic
+  and retail data.
 
 ## Game data
 
-Use your own installed GOG 1.22L copy of Revenant. The project includes zero
+Use your own GOG 1.22L copy of Revenant. The project includes zero
 copyrighted game assets. This is an independent, unaffiliated community project.
 [Project page](https://goodoldgames.dev/en/page/revenant) · [Legal](LEGAL.md)
+
+## Install
+
+From the extracted Linux binary release, use your unpacked GOG installer tree
+or offline installer EXE. The EXE requires `innoextract`.
+
+```sh
+./install.sh --source "<dir-or-exe>" --prebuilt
+```
+
+By default, the installer writes data and `revenant.ini` under
+`${XDG_DATA_HOME:-$HOME/.local/share}/revenantport` and installs the binaries
+in `$HOME/.local/bin`. Pass the installed paths via `--data` and `--settings`
+when launching `revenantport`. In a source checkout, use `./tools/install.sh`
+to install data.
 
 ## Build
 

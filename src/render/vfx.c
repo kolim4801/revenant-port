@@ -858,6 +858,11 @@ int rvn_vfx_has_model(struct rvn_vfx_system *sys, const char *path)
   return vfx_load_model(sys, path) >= 0;
 }
 
+int rvn_vfx_prewarm(struct rvn_vfx_system *sys, const char *path)
+{
+  return vfx_load_model(sys, path) >= 0;
+}
+
 int rvn_vfx_spawn(struct rvn_vfx_system *sys, const struct rvn_vfx_spawn_params *params)
 {
   if (!sys || !params) return -1;
@@ -1474,6 +1479,22 @@ static int vfx_blend_is_alpha(enum rvn_i3d_blend_mode b)
          b == RVN_I3D_BLEND_LITALPHAZ;
 }
 
+static void vfx_particle_texel_bounds(float uv_min, float uv_max, uint32_t size,
+                                      uint32_t *min_texel, uint32_t *max_texel)
+{
+  float last = (float)(size - 1u);
+  float lo = fmaxf(0.0f, uv_min * (float)size - 0.5f);
+  float hi = fminf(last, uv_max * (float)size - 0.5f);
+  float first_center = ceilf(lo), last_center = floorf(hi);
+  if (first_center > last_center) {
+    /* A sub-rect with no texel center uses the texel nearest its midpoint. */
+    float center = floorf((lo + hi) * 0.5f + 0.5f);
+    first_center = last_center = fminf(last, fmaxf(0.0f, center));
+  }
+  *min_texel = (uint32_t)first_center;
+  *max_texel = (uint32_t)last_center;
+}
+
 static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_model *m,
                                 enum rvn_i3d_blend_mode model_blend, int want_alpha,
                                 int32_t wx, int32_t wy, int32_t wz,
@@ -1491,6 +1512,23 @@ static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_
     vfx_eval_ramp(ed->color, ed->color_n, pct, col_v);
     vfx_eval_ramp(ed->alpha, ed->alpha_n, pct, alp_v);
     float rad = vfx_particle_radius(in, ed, pt);
+
+    const uint8_t *tr = (ed->part_tex_idx >= 0 && (uint32_t)ed->part_tex_idx < m->tex.count)
+        ? m->tex.rgba[ed->part_tex_idx] : NULL;
+    uint32_t tw = tr ? m->tex.w[ed->part_tex_idx] : 0u;
+    uint32_t th = tr ? m->tex.h[ed->part_tex_idx] : 0u;
+    if (tw == 0u || th == 0u) tr = NULL;
+    const int colorkey_alpha = tr && want_alpha && m->tex.has_alpha &&
+                               !m->tex.has_alpha[ed->part_tex_idx];
+    uint32_t min_tx = 0u, max_tx = 0u, min_ty = 0u, max_ty = 0u;
+    if (tr) {
+      float u_min = fminf(ed->part_u0, ed->part_u1);
+      float u_max = fmaxf(ed->part_u0, ed->part_u1);
+      float v_min = fminf(ed->part_v0, ed->part_v1);
+      float v_max = fmaxf(ed->part_v0, ed->part_v1);
+      vfx_particle_texel_bounds(u_min, u_max, tw, &min_tx, &max_tx);
+      vfx_particle_texel_bounds(v_min, v_max, th, &min_ty, &max_ty);
+    }
 
     for (uint32_t trail = 0u; trail <= ed->num_trails; ++trail) {
     float step = (float)trail * 0.65f;
@@ -1510,10 +1548,6 @@ static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_
     int32_t y1 = fy1 > (float)(h - 1) ? h - 1 : (int32_t)fy1;
     if (x0 > x1 || y0 > y1) continue;
 
-    const uint8_t *tr = (ed->part_tex_idx >= 0 && (uint32_t)ed->part_tex_idx < m->tex.count)
-        ? m->tex.rgba[ed->part_tex_idx] : NULL;
-    uint32_t tw = tr ? m->tex.w[ed->part_tex_idx] : 0u;
-    uint32_t th = tr ? m->tex.h[ed->part_tex_idx] : 0u;
     float a_mul = fminf(1.0f, fmaxf(0.0f, alp_v[0])) * (1.0f - 0.28f * (float)trail);
 
     for (int32_t py = y0; py <= y1; ++py) {
@@ -1531,16 +1565,37 @@ static void vfx_splat_particles(const struct vfx_instance *in, const struct vfx_
         if (tr) {
           float tu = ed->part_u0 + u * (ed->part_u1 - ed->part_u0);
           float tv = ed->part_v0 + sample_v * (ed->part_v1 - ed->part_v0);
-          tu = fminf(0.9999f, fmaxf(0.0f, tu));
-          tv = fminf(0.9999f, fmaxf(0.0f, tv));
-          uint32_t tx = (uint32_t)(tu * (float)tw), ty = (uint32_t)(tv * (float)th);
-          if (tx >= tw) tx = tw - 1u;
-          if (ty >= th) ty = th - 1u;
-          const uint8_t *sp = tr + ((size_t)ty * tw + tx) * 4u;
-          if (want_alpha && m->tex.has_alpha && !m->tex.has_alpha[ed->part_tex_idx] &&
-              sp[0] == 0u && sp[1] == 0u && sp[2] == 0u) continue;
-          for (unsigned k = 0; k < 3u; ++k) sample_rgb[k] = (float)sp[k] / 255.0f;
-          sa *= (float)sp[3] / 255.0f;
+          float fx = tu * (float)tw - 0.5f;
+          float fy = tv * (float)th - 0.5f;
+          fx = fminf((float)max_tx, fmaxf((float)min_tx, fx));
+          fy = fminf((float)max_ty, fmaxf((float)min_ty, fy));
+          uint32_t tx0 = (uint32_t)fx, ty0 = (uint32_t)fy;
+          uint32_t tx1 = tx0 < max_tx ? tx0 + 1u : max_tx;
+          uint32_t ty1 = ty0 < max_ty ? ty0 + 1u : max_ty;
+          float frac_x = fx - (float)tx0, frac_y = fy - (float)ty0;
+          float w00 = (1.0f - frac_x) * (1.0f - frac_y);
+          float w10 = frac_x * (1.0f - frac_y);
+          float w01 = (1.0f - frac_x) * frac_y;
+          float w11 = frac_x * frac_y;
+          const uint8_t *texels[4] = {
+            tr + ((size_t)ty0 * tw + tx0) * 4u,
+            tr + ((size_t)ty0 * tw + tx1) * 4u,
+            tr + ((size_t)ty1 * tw + tx0) * 4u,
+            tr + ((size_t)ty1 * tw + tx1) * 4u
+          };
+          const float weights[4] = {w00, w10, w01, w11};
+          float premul[3] = {0.0f, 0.0f, 0.0f}, a_out = 0.0f;
+          for (unsigned i = 0; i < 4u; ++i) {
+            const uint8_t *sp = texels[i];
+            if (colorkey_alpha && sp[0] == 0u && sp[1] == 0u && sp[2] == 0u) continue;
+            float wa = weights[i] * ((float)sp[3] / 255.0f);
+            a_out += wa;
+            for (unsigned k = 0; k < 3u; ++k) premul[k] += wa * (float)sp[k];
+          }
+          if (a_out <= 0.004f) continue;
+          float inv_alpha = 1.0f / (a_out * 255.0f);
+          for (unsigned k = 0; k < 3u; ++k) sample_rgb[k] = premul[k] * inv_alpha;
+          sa = a_mul * a_out;
         } else {
           float dx = u * 2.0f - 1.0f, dy = sample_v * 2.0f - 1.0f;
           float d = 1.0f - (dx * dx + dy * dy);
@@ -1873,6 +1928,14 @@ static void vfx_emit_pass(struct rvn_vfx_system *sys, const struct vfx_instance 
     if (!nd) return;
     *buf_depth = nd;
     *buf_cap = need;
+  }
+
+  if (strstr(m->key, "gvortex.i3d") != NULL) {
+    static const float gv_mul[3] = {0.40f, 0.36f, 0.48f};
+    for (uint32_t oi = 0u; oi < m->obj_count && oi < sys->attr_obj_cap; ++oi) {
+      for (unsigned k = 0u; k < 3u; ++k)
+        sys->fade_scratch[oi * 4u + k] *= gv_mul[k];
+    }
   }
 
   struct rvn_i3d_fx_opts fx = {

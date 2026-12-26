@@ -66,6 +66,8 @@ struct rvn_sprite_cache {
     uint32_t prefetch_near_cursor;
     uint32_t *vis_items;
     uint32_t vis_cap;
+    uint32_t *cand_items;
+    size_t cand_cap;
     size_t pinned_bytes;
     size_t get_pinned_bytes;
     struct rvn_sprite_cache_stats stats;
@@ -128,6 +130,7 @@ void rvn_sprite_cache_destroy(struct rvn_sprite_cache *cache)
         free((void *)cache->pos.entries[i].sprite.zbuf);
     }
     free(cache->vis_items);
+    free(cache->cand_items);
     free(cache->reserve_misses);
     free(cache);
 }
@@ -1153,6 +1156,61 @@ static int probe_budget_exhausted(uint32_t cold_loads, uint32_t load_limit,
     return 0;
 }
 
+static int64_t sprite_floor_div_pow2(int64_t val, int shift)
+{
+    return shift == 0 ? val :
+        (val < 0 ? -((-(val + 1)) / ((int64_t)1 << shift)) - 1 :
+                   val / ((int64_t)1 << shift));
+}
+
+struct sprite_view_env {
+    int64_t cam_x, cam_y, cam_z, half_w, half_h;
+    int64_t min_sx, max_sx, min_sy, max_sy;
+    int shift, empty;
+};
+
+static struct sprite_view_env sprite_view_env_init(const struct rvn_world_view *v,
+                                                   uint32_t vw, uint32_t vh)
+{
+    uint32_t cx0 = 0, cy0 = 0, cx1 = vw, cy1 = vh;
+    if (v->clip_x1 > v->clip_x0 && v->clip_y1 > v->clip_y0) {
+        cx0 = v->clip_x0 < vw ? v->clip_x0 : vw;
+        cy0 = v->clip_y0 < vh ? v->clip_y0 : vh;
+        cx1 = v->clip_x1 < vw ? v->clip_x1 : vw;
+        cy1 = v->clip_y1 < vh ? v->clip_y1 : vh;
+    }
+    if (vw == 0 || vh == 0 || vw > RVN_SCENE_MAX_DIM || vh > RVN_SCENE_MAX_DIM ||
+        v->zoom_shift < 0 || v->zoom_shift > 8 || cx0 >= cx1 || cy0 >= cy1)
+        return (struct sprite_view_env){.empty = 1};
+
+    const int64_t reg_pad = ((int64_t)RVN_SPRITE_MAX_REG >> v->zoom_shift) + 1;
+    const int64_t dim_pad = ((int64_t)(RVN_CGSR_MAX_DIM - 1u) >> v->zoom_shift) + 1;
+    return (struct sprite_view_env){
+        .cam_x = v->cam_x, .cam_y = v->cam_y, .cam_z = v->cam_z,
+        .half_w = (int64_t)(vw / 2u), .half_h = (int64_t)(vh / 2u),
+        .min_sx = (int64_t)cx0 - reg_pad - dim_pad,
+        .max_sx = (int64_t)cx1 + reg_pad,
+        .min_sy = (int64_t)cy0 - reg_pad - dim_pad,
+        .max_sy = (int64_t)cy1 + reg_pad,
+        .shift = v->zoom_shift, .empty = 0
+    };
+}
+
+static int placement_within_max_envelope(const struct sprite_view_env *env,
+                                         const struct rvn_sprite_placement *it)
+{
+    if (env->empty)
+        return 0;
+    const int64_t dx = (int64_t)it->x - env->cam_x;
+    const int64_t dy = (int64_t)it->y - env->cam_y;
+    const int64_t dz = (int64_t)it->z - env->cam_z;
+    const int64_t sx = env->half_w + sprite_floor_div_pow2(dx - dy, env->shift);
+    const int64_t sy = env->half_h +
+        sprite_floor_div_pow2(sprite_floor_div_pow2(dx + dy, 1) - dz, env->shift);
+    return sx > env->min_sx && sx < env->max_sx &&
+           sy > env->min_sy && sy < env->max_sy;
+}
+
 static int placement_overlaps_near_band(const struct rvn_world_view *view,
                                         uint32_t vw, uint32_t vh,
                                         const struct rvn_sprite_placement *it)
@@ -1181,6 +1239,27 @@ struct assemble_vis {
     uint8_t buckets_ready;
     uint32_t bucket_counts[SPRITE_VIS_BUCKETS];
 };
+
+static int cand_push(struct rvn_sprite_cache *cache, size_t *cand_count, uint32_t idx)
+{
+    if (*cand_count == cache->cand_cap) {
+        size_t cap = cache->cand_cap ? cache->cand_cap : 256u;
+        if (cache->cand_cap) {
+            if (cap > SIZE_MAX / 2u)
+                return 0;
+            cap *= 2u;
+        }
+        if (cap > SIZE_MAX / sizeof(*cache->cand_items))
+            return 0;
+        uint32_t *grown = realloc(cache->cand_items, cap * sizeof(*grown));
+        if (!grown)
+            return 0;
+        cache->cand_items = grown;
+        cache->cand_cap = cap;
+    }
+    cache->cand_items[(*cand_count)++] = idx;
+    return 1;
+}
 
 static void vis_record(struct rvn_sprite_cache *cache, struct assemble_vis *vis,
                        uint32_t idx)
@@ -1298,16 +1377,33 @@ static int assemble_probe_pass(struct rvn_sprite_cache *cache,
                                uint32_t vw, uint32_t vh,
                                const struct rvn_sprite_placement *items,
                                uint32_t item_count, uint32_t sprite_cap,
+                               const uint32_t *cand_items, size_t cand_count,
                                size_t *sprite_cutoff, struct assemble_vis *vis,
                                int want_marker_vis, int near_only, uint32_t *cursor,
                                uint32_t *cold_loads, uint32_t load_limit,
                                size_t *cold_bytes, size_t byte_limit,
                                uint32_t *completed)
 {
+    const struct sprite_view_env env = sprite_view_env_init(view, vw, vh);
     size_t start = *cursor % item_count;
-    for (size_t step = 0; step < item_count; ++step) {
-        size_t i = (start + step) % item_count;
+    if (cand_items && cand_count == 0)
+        return 0;
+    size_t pos = 0, count = cand_items ? cand_count : item_count;
+    if (cand_items) {
+        while (pos < cand_count && cand_items[pos] < start)
+            ++pos;
+        if (pos == cand_count)
+            pos = 0;
+    } else {
+        pos = start;
+    }
+    for (size_t step = 0; step < count; ++step) {
+        size_t i = cand_items ? cand_items[pos] : pos;
+        if (++pos == count)
+            pos = 0;
         const struct rvn_sprite_placement *it = &items[i];
+        if (!placement_within_max_envelope(&env, it))
+            continue;
         struct rvn_sprite_bound *b = it->bound;
         const char *path = it->imagery;
         if (b && b->state != 0 && !bound_valid_for(b, vfs, path, cache->stats.budget_bytes))
@@ -1570,15 +1666,20 @@ static int assemble_probe_pass(struct rvn_sprite_cache *cache,
 static void assemble_emit(struct rvn_sprite_cache *cache, const struct rvn_vfs *vfs,
                           const struct rvn_world_view *view, uint32_t vw, uint32_t vh,
                           const struct rvn_sprite_placement *items, uint32_t item_count,
+                          const uint32_t *cand_items, size_t cand_count,
                           int resolve_bounds, struct rvn_world_sprite *sprites,
                           uint32_t sprite_cap, uint32_t *out_sprite_count,
                           struct rvn_world_marker *markers, uint32_t marker_cap,
                           uint32_t *out_marker_count, size_t *out_cutoff)
 {
+    const struct sprite_view_env env = sprite_view_env_init(view, vw, vh);
     uint32_t sc = 0, mc = 0;
     size_t emit_cutoff = sprite_cap == 0 ? 0 : item_count;
-    for (size_t i = 0; i < item_count; ++i) {
+    for (size_t k = 0, count = cand_items ? cand_count : item_count; k < count; ++k) {
+        size_t i = cand_items ? cand_items[k] : k;
         const struct rvn_sprite_placement *it = &items[i];
+        if (!placement_within_max_envelope(&env, it))
+            continue;
         struct rvn_sprite_bound *b = it->bound;
         const char *path = it->imagery;
         if (b && b->state != 0 && !bound_valid_for(b, vfs, path, cache->stats.budget_bytes))
@@ -1644,16 +1745,25 @@ static size_t pin_visible_prefix(struct rvn_sprite_cache *cache,
                                  uint32_t vw, uint32_t vh,
                                  const struct rvn_sprite_placement *items,
                                  uint32_t item_count, uint32_t sprite_cap,
-                                 struct assemble_vis *vis, int track_misses)
+                                 struct assemble_vis *vis, int track_misses,
+                                 size_t *out_cand_count)
 {
+    const struct sprite_view_env env = sprite_view_env_init(view, vw, vh);
     if (sprite_cap == 0)
         return 0;
+    int cand_ok = 1;
+    if (out_cand_count)
+        *out_cand_count = 0;
     reserve_reset(cache);
     uint32_t drawn = 0, reserved_draws = 0;
     uint32_t reserved_entries = cache->get_pinned_entries;
     size_t reserved_bytes = cache->get_pinned_bytes;
     for (size_t i = 0; i < item_count; ++i) {
         const struct rvn_sprite_placement *it = &items[i];
+        if (!placement_within_max_envelope(&env, it))
+            continue;
+        if (out_cand_count)
+            cand_ok = cand_ok && cand_push(cache, out_cand_count, (uint32_t)i);
         struct rvn_sprite_bound *b = it->bound;
         const char *path = it->imagery;
         if (b && b->state != 0 && !bound_valid_for(b, vfs, path, cache->stats.budget_bytes))
@@ -1672,7 +1782,7 @@ static size_t pin_visible_prefix(struct rvn_sprite_cache *cache,
             (rvn_world_marker_overlaps_view(view, vw, vh, it->x, it->y, it->z) ||
              placement_overlaps_envelope(view, vw, vh, it)))
             vis_record(cache, vis, (uint32_t)i);
-        if (!b || b->state != 1 || !bound_valid_for(b, vfs, path, cache->stats.budget_bytes) || !path || !*path)
+        if (!b || b->state != 1 || !path || !*path)
             continue;
         uint64_t px_bytes = bound_pixel_bytes(b);
         if (px_bytes > cache->stats.budget_bytes ||
@@ -1718,6 +1828,14 @@ static size_t pin_visible_prefix(struct rvn_sprite_cache *cache,
             if (++drawn == sprite_cap) {
                 if (vis)
                     vis->drawn_bound = drawn;
+                if (out_cand_count && cand_ok) {
+                    for (size_t j = i + 1; j < item_count; ++j) {
+                        if (placement_within_max_envelope(&env, &items[j]))
+                            cand_ok = cand_ok && cand_push(cache, out_cand_count, (uint32_t)j);
+                    }
+                }
+                if (out_cand_count && !cand_ok)
+                    *out_cand_count = SIZE_MAX;
                 return i;
             }
             continue;
@@ -1753,6 +1871,8 @@ static size_t pin_visible_prefix(struct rvn_sprite_cache *cache,
     }
     if (vis)
         vis->drawn_bound = drawn;
+    if (out_cand_count && !cand_ok)
+        *out_cand_count = SIZE_MAX;
     return item_count;
 }
 
@@ -1778,7 +1898,7 @@ static int repin_frame_impl(struct rvn_sprite_cache *cache,
     reserve_reset(cache);
     if (item_count > 0)
         (void)pin_visible_prefix(cache, vfs, view, vw, vh, items, item_count,
-                                 sprite_cap, NULL, advance_frame);
+                                 sprite_cap, NULL, advance_frame, NULL);
     cache->prepare_active = (advance_frame && item_count > 0 && !cache->reserve_oom) ? 1u : 0u;
     return 0;
 }
@@ -1836,8 +1956,13 @@ int rvn_sprite_assemble_frame(struct rvn_sprite_cache *cache,
         return 0;
 
     struct assemble_vis vis = {0};
+    size_t cand_count = 0;
     size_t sprite_cutoff = pin_visible_prefix(cache, vfs, view, vw, vh, items,
-                                              item_count, sprite_cap, &vis, 0);
+                                              item_count, sprite_cap, &vis, 0,
+                                              sprite_cap ? &cand_count : NULL);
+    uint32_t empty_candidate = 0;
+    const uint32_t *cand_items = sprite_cap && cand_count != SIZE_MAX
+        ? (cache->cand_items ? cache->cand_items : &empty_candidate) : NULL;
     if (vis.vis_count >= sprite_cap && !vis.overflow) {
         for (size_t k = 0; k < vis.vis_count; ++k) {
             const char *path = items[cache->vis_items[k]].imagery;
@@ -1862,26 +1987,26 @@ int rvn_sprite_assemble_frame(struct rvn_sprite_cache *cache,
     cache->assemble_near_first = 0;
 
     int first_paused = assemble_probe_pass(cache, vfs, view, vw, vh, items, item_count,
-                                           sprite_cap, &sprite_cutoff, &vis, first_vis, !first_vis,
+                                           sprite_cap, cand_items, cand_count, &sprite_cutoff, &vis, first_vis, !first_vis,
                                            first_vis ? &cache->assemble_cursor[0] : &cache->assemble_near_cursor,
                                            &cold_loads, first_load_limit,
                                            &cold_bytes, first_byte_limit, &completed);
     if (!first_vis)
         first_paused |= assemble_probe_pass(cache, vfs, view, vw, vh, items, item_count,
-                                            sprite_cap, &sprite_cutoff, &vis, 0, 0,
+                                            sprite_cap, cand_items, cand_count, &sprite_cutoff, &vis, 0, 0,
                                             &cache->assemble_cursor[1],
                                             &cold_loads, first_load_limit,
                                             &cold_bytes, first_byte_limit, &completed);
     uint32_t before_second = completed;
     int second_paused = assemble_probe_pass(cache, vfs, view, vw, vh, items, item_count,
-                                            sprite_cap, &sprite_cutoff, &vis, !first_vis, first_vis,
+                                            sprite_cap, cand_items, cand_count, &sprite_cutoff, &vis, !first_vis, first_vis,
                                             first_vis ? &cache->assemble_near_cursor : &cache->assemble_cursor[0],
                                             &cold_loads, RVN_SPRITE_MAX_FRAME_LOADS,
                                             &cold_bytes, RVN_SPRITE_MAX_FRAME_BYTES,
                                             &completed);
     if (first_vis)
         second_paused |= assemble_probe_pass(cache, vfs, view, vw, vh, items, item_count,
-                                             sprite_cap, &sprite_cutoff, &vis, 0, 0,
+                                             sprite_cap, cand_items, cand_count, &sprite_cutoff, &vis, 0, 0,
                                              &cache->assemble_cursor[1],
                                              &cold_loads, RVN_SPRITE_MAX_FRAME_LOADS,
                                              &cold_bytes, RVN_SPRITE_MAX_FRAME_BYTES,
@@ -1891,21 +2016,21 @@ int rvn_sprite_assemble_frame(struct rvn_sprite_cache *cache,
     if ((first_paused || cache->reserve_failed) && !probe_budget_exhausted(cold_loads, RVN_SPRITE_MAX_FRAME_LOADS,
                                                 cold_bytes, RVN_SPRITE_MAX_FRAME_BYTES)) {
         (void)assemble_probe_pass(cache, vfs, view, vw, vh, items, item_count,
-                                  sprite_cap, &sprite_cutoff, &vis, first_vis, !first_vis,
+                                  sprite_cap, cand_items, cand_count, &sprite_cutoff, &vis, first_vis, !first_vis,
                                   first_vis ? &cache->assemble_cursor[0] : &cache->assemble_near_cursor,
                                   &cold_loads, RVN_SPRITE_MAX_FRAME_LOADS,
                                   &cold_bytes, RVN_SPRITE_MAX_FRAME_BYTES,
                                   &completed);
         if (!first_vis)
             (void)assemble_probe_pass(cache, vfs, view, vw, vh, items, item_count,
-                                      sprite_cap, &sprite_cutoff, &vis, 0, 0,
+                                      sprite_cap, cand_items, cand_count, &sprite_cutoff, &vis, 0, 0,
                                       &cache->assemble_cursor[1],
                                       &cold_loads, RVN_SPRITE_MAX_FRAME_LOADS,
                                       &cold_bytes, RVN_SPRITE_MAX_FRAME_BYTES,
                                       &completed);
     }
 
-    assemble_emit(cache, vfs, view, vw, vh, items, item_count, 0,
+    assemble_emit(cache, vfs, view, vw, vh, items, item_count, cand_items, cand_count, 0,
                   sprites, sprite_cap, out_sprite_count, markers, marker_cap, out_marker_count,
                   NULL);
     return 0;
@@ -2161,6 +2286,7 @@ static void plan_prefetch_reservations(struct rvn_sprite_cache *cache,
                                        const struct rvn_sprite_placement *items,
                                        uint32_t sprite_cap, size_t emit_cutoff)
 {
+    const struct sprite_view_env env = sprite_view_env_init(view, vw, vh);
     reserve_reset(cache);
     if (sprite_cap == 0 || emit_cutoff == 0)
         return;
@@ -2170,11 +2296,13 @@ static void plan_prefetch_reservations(struct rvn_sprite_cache *cache,
     size_t reserved_bytes = cache->get_pinned_bytes;
     for (size_t i = 0; i < emit_cutoff && reserved_draws < sprite_cap; ++i) {
         const struct rvn_sprite_placement *it = &items[i];
+        if (!placement_within_max_envelope(&env, it))
+            continue;
         struct rvn_sprite_bound *b = it->bound;
         const char *path = it->imagery;
         if (b && b->state != 0 && !bound_valid_for(b, vfs, path, cache->stats.budget_bytes))
             b->state = 0;
-        if (!b || b->state != 1 || !bound_valid_for(b, vfs, path, cache->stats.budget_bytes) || !path || !*path)
+        if (!b || b->state != 1 || !path || !*path)
             continue;
         uint64_t px_bytes = bound_pixel_bytes(b);
         if (px_bytes > cache->stats.budget_bytes ||
@@ -2235,10 +2363,13 @@ static int assemble_prefetch_pass(struct rvn_sprite_cache *cache,
                                   struct rvn_sprite_prefetch_req *reqs,
                                   uint32_t limit, uint32_t *count)
 {
+    const struct sprite_view_env env = sprite_view_env_init(view, vw, vh);
     size_t start = *cursor % item_count;
     for (size_t step = 0; step < item_count; ++step) {
         size_t i = (start + step) % item_count;
         const struct rvn_sprite_placement *it = &items[i];
+        if (!placement_within_max_envelope(&env, it))
+            continue;
         struct rvn_sprite_bound *b = it->bound;
         const char *path = it->imagery;
         if (b && b->state != 0 && !bound_valid_for(b, vfs, path, cache->stats.budget_bytes))
@@ -2364,7 +2495,7 @@ int rvn_sprite_assemble_resident(struct rvn_sprite_cache *cache,
         return 0;
 
     size_t emit_cutoff = 0;
-    assemble_emit(cache, vfs, view, vw, vh, items, item_count, 1,
+    assemble_emit(cache, vfs, view, vw, vh, items, item_count, NULL, 0, 1,
                   sprites, sprite_cap, out_sprite_count, markers, marker_cap, out_marker_count,
                   &emit_cutoff);
     if (!reqs || req_cap == 0)

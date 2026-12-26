@@ -129,14 +129,6 @@ static enum rvn_persist_err write_atomic_verified(const char *path, const uint8_
     if (err == RVN_PERSIST_OK && (rlen != len || memcmp(rb, buf, len) != 0)) err = RVN_PERSIST_ERR_IO;
     free(rb); return err;
 }
-#define DEFINE_PERSIST_FILE(kind) \
-enum rvn_persist_err rvn_persist_##kind##_load_file(const char *path, struct rvn_##kind *out) { \
-    uint8_t *buf; size_t len; if (!out) return RVN_PERSIST_ERR_ARG; \
-    enum rvn_persist_err err = read_bounded_file(path, RVN_SAVE_MAX_BYTES, &buf, &len); if (err) return err; \
-    struct rvn_##kind parsed; rvn_##kind##_init(&parsed); err = map_save_err(rvn_##kind##_parse(buf, len, &parsed)); free(buf); \
-    if (err == RVN_PERSIST_OK) { rvn_##kind##_free(out); *out = parsed; } else rvn_##kind##_free(&parsed); return err; } \
-enum rvn_persist_err rvn_persist_##kind##_save_file(const char *path, const struct rvn_##kind *value) { uint8_t *buf = NULL; size_t len = 0; enum rvn_persist_err err = map_save_err(rvn_##kind##_write(value, &buf, &len)); if (!err) err = write_atomic_verified(path, buf, len); free(buf); return err; }
-DEFINE_PERSIST_FILE(sav) DEFINE_PERSIST_FILE(chr)
 void rvn_persist_snapshot_init(struct rvn_persist_snapshot *snap) {
     if (snap) { memset(snap, 0, sizeof *snap); snap->version = RVN_PERSIST_VERSION; }
 }
@@ -348,6 +340,46 @@ enum rvn_persist_err rvn_persist_snapshot_load_file(const char *path, struct rvn
 enum rvn_persist_err rvn_persist_snapshot_save_file(const char *path, const struct rvn_persist_snapshot *snap) {
     uint8_t *buf = NULL; size_t len = 0;
     enum rvn_persist_err err = rvn_persist_snapshot_encode(snap, &buf, &len);
+    if (err == RVN_PERSIST_OK) err = write_atomic_verified(path, buf, len);
+    free(buf); return err;
+}
+
+enum rvn_persist_err rvn_persist_sav_load_file(const char *path, struct rvn_sav *out) {
+    if (!out) return RVN_PERSIST_ERR_ARG;
+    uint8_t *buf = NULL; size_t len = 0;
+    enum rvn_persist_err err = read_bounded_file(path, RVN_SAVE_MAX_BYTES, &buf, &len);
+    if (err != RVN_PERSIST_OK) return err;
+    struct rvn_sav parsed; rvn_sav_init(&parsed);
+    err = map_save_err(rvn_sav_parse(buf, len, &parsed));
+    free(buf);
+    if (err == RVN_PERSIST_OK) { rvn_sav_free(out); *out = parsed; }
+    else rvn_sav_free(&parsed);
+    return err;
+}
+
+enum rvn_persist_err rvn_persist_sav_save_file(const char *path, const struct rvn_sav *sav) {
+    uint8_t *buf = NULL; size_t len = 0;
+    enum rvn_persist_err err = map_save_err(rvn_sav_write(sav, &buf, &len));
+    if (err == RVN_PERSIST_OK) err = write_atomic_verified(path, buf, len);
+    free(buf); return err;
+}
+
+enum rvn_persist_err rvn_persist_chr_load_file(const char *path, struct rvn_chr *out) {
+    if (!out) return RVN_PERSIST_ERR_ARG;
+    uint8_t *buf = NULL; size_t len = 0;
+    enum rvn_persist_err err = read_bounded_file(path, RVN_SAVE_MAX_BYTES, &buf, &len);
+    if (err != RVN_PERSIST_OK) return err;
+    struct rvn_chr parsed; rvn_chr_init(&parsed);
+    err = map_save_err(rvn_chr_parse(buf, len, &parsed));
+    free(buf);
+    if (err == RVN_PERSIST_OK) { rvn_chr_free(out); *out = parsed; }
+    else rvn_chr_free(&parsed);
+    return err;
+}
+
+enum rvn_persist_err rvn_persist_chr_save_file(const char *path, const struct rvn_chr *chr) {
+    uint8_t *buf = NULL; size_t len = 0;
+    enum rvn_persist_err err = map_save_err(rvn_chr_write(chr, &buf, &len));
     if (err == RVN_PERSIST_OK) err = write_atomic_verified(path, buf, len);
     free(buf); return err;
 }

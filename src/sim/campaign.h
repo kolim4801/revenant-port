@@ -15,7 +15,7 @@
 
 #define RVN_CAMPAIGN_MAX_CHECKPOINTS 64u
 #define RVN_CAMPAIGN_NAME_CAP 64u
-#define RVN_CAMPAIGN_MAX_ALWAYS 16u
+#define RVN_CAMPAIGN_MAX_ALWAYS 64u
 
 enum rvn_campaign_err {
     RVN_CAMPAIGN_OK = 0,
@@ -63,6 +63,7 @@ struct rvn_campaign {
     struct rvn_combatant hero;
     struct rvn_rng rng;
     int32_t level_id;
+    uint32_t attack_level;
     uint64_t sim_tick;
     int active_cube_valid;
     uint32_t active_cube_index;

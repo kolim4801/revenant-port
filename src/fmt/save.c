@@ -237,6 +237,124 @@ enum rvn_save_err rvn_chr_write(const struct rvn_chr *c, uint8_t **out, size_t *
     return RVN_SAVE_OK;
 }
 
+enum {
+    CHR_STAT_COUNT_AT = 36,
+    CHR_STATS_AT = 37,
+    CHR_STAT_TAG_AT = 4,
+    CHR_STAT_SIZE = 8
+};
+
+static bool chr_decode_stat_tag(const uint8_t *src, char tag[5])
+{
+    bool padded = false;
+    for (size_t i = 0; i < 4; ++i) {
+        uint8_t byte = src[i] ^ 0x80u;
+        if (byte == 0) {
+            if (i == 0)
+                return false;
+            padded = true;
+        } else if (padded || !((byte >= 0x41u && byte <= 0x5au) ||
+                               (byte >= 0x30u && byte <= 0x39u))) {
+            return false;
+        }
+        tag[i] = (char)byte;
+    }
+    tag[4] = '\0';
+    return true;
+}
+
+static bool chr_stat_table(const struct rvn_chr *c, uint32_t *count)
+{
+    if (!c || !c->tail || c->tail_len < CHR_STATS_AT)
+        return false;
+    uint32_t n = c->tail[CHR_STAT_COUNT_AT];
+    if (n > (c->tail_len - CHR_STATS_AT) / CHR_STAT_SIZE)
+        return false;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t *entry = c->tail + CHR_STATS_AT + i * CHR_STAT_SIZE;
+        char tag[5];
+        if (!chr_decode_stat_tag(entry + CHR_STAT_TAG_AT, tag))
+            return false;
+    }
+    *count = n;
+    return true;
+}
+
+uint32_t rvn_chr_stat_count(const struct rvn_chr *c)
+{
+    uint32_t count;
+    return chr_stat_table(c, &count) ? count : 0;
+}
+
+int rvn_chr_stat_at(const struct rvn_chr *c, uint32_t idx, struct rvn_chr_stat *out)
+{
+    if (!out || idx >= rvn_chr_stat_count(c))
+        return 0;
+    const uint8_t *entry = c->tail + CHR_STATS_AT + idx * CHR_STAT_SIZE;
+    chr_decode_stat_tag(entry + CHR_STAT_TAG_AT, out->tag);
+    out->value = read_i32(entry);
+    return 1;
+}
+
+static size_t chr_find_stat_offset(const struct rvn_chr *c, const char *tag)
+{
+    if (!tag || !*tag)
+        return 0;
+    uint32_t count = rvn_chr_stat_count(c);
+    for (uint32_t i = 0; i < count; ++i) {
+        size_t off = CHR_STATS_AT + i * CHR_STAT_SIZE;
+        char decoded[5];
+        chr_decode_stat_tag(c->tail + off + CHR_STAT_TAG_AT, decoded);
+        if (ascii_equal(decoded, tag))
+            return off;
+    }
+    return 0;
+}
+
+int rvn_chr_find_stat(const struct rvn_chr *c, const char *tag, int32_t *out_value)
+{
+    if (!out_value)
+        return 0;
+    size_t off = chr_find_stat_offset(c, tag);
+    if (!off)
+        return 0;
+    *out_value = read_i32(c->tail + off);
+    return 1;
+}
+
+int rvn_chr_set_stat(struct rvn_chr *c, const char *tag, int32_t value)
+{
+    size_t off = chr_find_stat_offset(c, tag);
+    if (!off)
+        return 0;
+    write_u32(c->tail + off, (uint32_t)value);
+    return 1;
+}
+
+int rvn_chr_anim_state(const struct rvn_chr *c, char *out, size_t cap)
+{
+    uint32_t count;
+    if (!out || !chr_stat_table(c, &count))
+        return 0;
+    size_t off = CHR_STATS_AT + count * CHR_STAT_SIZE;
+    size_t remaining = c->tail_len - off;
+    const uint8_t *anim = c->tail + off;
+    if (remaining < 2 || anim[0] != 1)
+        return 0;
+
+    size_t len = anim[1];
+    if (len >= cap || len > remaining - 2)
+        return 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (anim[2 + i] < 0x20u || anim[2 + i] > 0x7eu)
+            return 0;
+    }
+    memmove(out, anim + 2, len);
+    out[len] = '\0';
+    return 1;
+}
+
 enum { SAV_HEADER_SIZE = 0x84, SAV_VAR_FIXED_SIZE = 5 };
 
 enum rvn_save_err rvn_sav_parse(const uint8_t *buf, size_t len, struct rvn_sav *out)
